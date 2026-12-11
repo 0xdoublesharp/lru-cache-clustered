@@ -85,6 +85,7 @@ async function startWorker(): Promise<void> {
   // L1 is enabled with a short TTL. Repeated reads for the same key within
   // the L1 TTL window are served from process-local memory with no IPC hop.
   const cache = await LRUCacheClustered.getInstance<string, ProductRecord>({
+    failsafe: 'reject',
     namespace: 'example-products',
     max: 10_000,
     ttl: CACHE_TTL_MS,
@@ -153,19 +154,8 @@ async function startWorker(): Promise<void> {
         const bypass = url.searchParams.get('bypass') === '1';
         const key = `product:${id}`;
 
-        let product: ProductRecord | undefined;
-        if (bypass) {
-          // bypassL1: true forces an IPC read to the primary even when L1 has
-          // a fresh entry. Use this for correctness-sensitive reads.
-          product = await cache.get(key, { bypassL1: true });
-        } else {
-          product = await cache.get(key);
-        }
-
-        if (!product) {
-          product = await loadProduct(id);
-          await cache.set(key, product, { ttl: CACHE_TTL_MS });
-        }
+        // Coordinate concurrent misses across workers, including bypass reads.
+        const product = await cache.fetch(key, () => loadProduct(id), { bypassL1: bypass });
 
         writeJson(res, 200, {
           servedBy: { pid: process.pid, workerId: cluster.worker?.id },

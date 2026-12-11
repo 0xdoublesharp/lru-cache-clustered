@@ -1,3 +1,20 @@
+# 2.1.6 / 2026-12-11
+
+## Cache correctness
+
+- Deliver completed `fetch()` results to waiting callers even if the entry expires or is evicted before their next poll. Explicit writes and deletes still take precedence.
+- Release timed-out fetch claims and stop new calls from joining superseded loads.
+- Prevent stale reads and superseded writes from filling L1 when invalidation listeners read, write, throw, or reopen a cache. Deliver worker notifications in order, suppress duplicates, and skip listeners removed during delivery.
+- Reject object keys in worker `fetch()` and `memoize()` calls before running the loader. Use string keys across workers.
+- Reject invalid TTLs and zero or non-finite `load()` timestamps before changing the cache.
+
+## Performance and compatibility
+
+- Read each distinct `mGet()` key once and preserve first-occurrence order. A fully warm batch now counts as one avoided IPC request in `ipcAvoided`.
+- Omit redundant eviction lists from bulk write responses and decode wrapped cache iterators on demand.
+- Share constructor types between ESM and CommonJS, preserve codec backing types, and keep the cluster listener active in bundled applications.
+- Return consistent HTTP errors in the examples. The Redis example now uses scripting to coordinate cold loads across clusters and prevent invalidated loads from refilling Redis. It returns HTTP 409 for a superseded load and HTTP 503 with `Retry-After` when a wait times out.
+
 # 2.1.5 / 2026-11-23
 
 - Update `packageManager` to `pnpm@12.21.0` and migrate `onlyBuiltDependencies` to `allowBuilds` in `pnpm-workspace.yaml`.

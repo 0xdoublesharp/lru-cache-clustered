@@ -74,6 +74,7 @@ async function startWorker(): Promise<void> {
   // Every worker points at the same primary-owned namespace, so per-client
   // counters are shared cluster-wide instead of split per process.
   const cache = await LRUCacheClustered.getInstance<string, number>({
+    failsafe: 'reject',
     namespace: 'example-rate-limit',
     max: 10_000,
     ttl: WINDOW_MS,

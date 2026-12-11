@@ -33,6 +33,7 @@ type AnyCache = LRUCache<NonNullish, NonNullish>;
 
 type DispatchContext = {
   workerId?: number;
+  sender?: object;
 };
 
 type FetchLock = {
@@ -62,7 +63,7 @@ type PrimaryState = {
   clusterListenerInstalled: boolean;
   nextFetchToken: number;
   nextMutationVersion: number;
-  activeEvictions?: { namespace: string; keys: NonNullish[] };
+  activeEvictions?: { namespace: string; keys?: NonNullish[] };
 };
 
 // The scoped and legacy package names can coexist during the migration window.
@@ -96,10 +97,14 @@ function bumpNamespaceVersion(namespace: string): number {
   return next;
 }
 
+function newStats(namespace: string): Stats {
+  return { namespace, hits: 0, misses: 0, sets: 0, deletes: 0, evictions: 0, size: 0 };
+}
+
 function getStats(namespace: string): Stats {
   let s = stats.get(namespace);
   if (!s) {
-    s = { namespace, hits: 0, misses: 0, sets: 0, deletes: 0, evictions: 0, size: 0 };
+    s = newStats(namespace);
     stats.set(namespace, s);
   }
   return s;
@@ -172,15 +177,23 @@ function writeEntry(
     cache.delete(key);
   }
   cache.set(key, value, setOpts);
-  return cache.peek(key, ALLOW_STALE) !== undefined;
+  return !exceedsEntrySize(cache, size);
 }
 
 function clearLeader(lock: FetchLock): void {
   lock.token = lock.requestId = undefined;
 }
 
-function supersedeFetch(namespace: string, key: NonNullish): boolean {
+function supersedeFetch(namespace: string, key: NonNullish, eviction = false): boolean {
   const locks = fetchLocks.get(namespace);
+  const lock = eviction && locks?.get(key);
+  if (lock && lock.resolved?.size) {
+    // Capacity pressure revokes live work but cannot retract completed calls.
+    clearLeader(lock);
+    lock.generation = '';
+    lock.followers.clear();
+    return true;
+  }
   const removed = locks?.delete(key) ?? false;
   if (locks?.size === 0) fetchLocks.delete(namespace);
   return removed;
@@ -205,7 +218,7 @@ function buildCache(options: SerializableLruOptions, s: Stats): AnyCache {
   if (options.maxSize && options.maxEntrySize && options.maxEntrySize > options.maxSize) {
     throw new TypeError('invalid maxEntrySize');
   }
-  if (options.ttlAutopurge) validateTtl(options.ttl, true);
+  validateTtl(options.ttl, options.ttlAutopurge);
   const opts: SerializableLruOptions & {
     dispose: (_value: NonNullish, key: NonNullish, reason: LRUCache.DisposeReason) => void;
   } = {
@@ -213,8 +226,9 @@ function buildCache(options: SerializableLruOptions, s: Stats): AnyCache {
     dispose: (_value, key, reason) => {
       if (reason === 'evict') {
         s.evictions += 1;
-        supersedeFetch(s.namespace, key);
-        if (primaryState.activeEvictions?.namespace === s.namespace) primaryState.activeEvictions.keys.push(key);
+        supersedeFetch(s.namespace, key, true);
+        const capture = primaryState.activeEvictions;
+        if (capture?.namespace === s.namespace) (capture.keys ??= []).push(key);
       }
     },
   };
@@ -225,8 +239,9 @@ function buildCache(options: SerializableLruOptions, s: Stats): AnyCache {
 export function getOrCreateCache(namespace: string, options?: SerializableLruOptions): AnyCache {
   let cache = caches.get(namespace);
   if (!cache) {
-    stats.delete(namespace);
-    cache = buildCache(options ?? {}, getStats(namespace));
+    const s = newStats(namespace);
+    cache = buildCache(options ?? {}, s);
+    stats.set(namespace, s);
     caches.set(namespace, cache);
     debug('%s', namespace);
   } else {
@@ -362,6 +377,10 @@ export function dispatchOp(namespace: string, payload: ExecPayload, context: Dis
         // Shallow-copy each entry because lru-cache@11 rewrites `entry.start`
         // in place from Date.now() to performance.now() during load().
         const copy = { ...safeEntry } as LRUCache.Entry<NonNullish>;
+        // A falsy timestamp bypasses lru-cache's clock conversion and expiry checks.
+        if (copy.start !== undefined && (!Number.isFinite(copy.start) || copy.start === 0)) {
+          throw new TypeError('invalid start');
+        }
         if (cache.ttl && copy.ttl === undefined) copy.ttl = 0;
         return [safeKey, copy] as [NonNullish, LRUCache.Entry<NonNullish>];
       });
@@ -378,8 +397,9 @@ export function dispatchOp(namespace: string, payload: ExecPayload, context: Dis
     case 'size':
       return getCache().size;
     case 'stats': {
+      const cache = getCache();
       const s = getStats(namespace);
-      s.size = getCache().size;
+      s.size = cache.size;
       return { ...s };
     }
     case 'purgeStale': {
@@ -396,7 +416,7 @@ export function dispatchOp(namespace: string, payload: ExecPayload, context: Dis
       const existed = current !== undefined;
       const next = (typeof current === 'number' ? current : 0) + amount * (payload.op === 'decr' ? -1 : 1);
       if (!Number.isFinite(amount) || !Number.isFinite(next)) throw new TypeError('invalid amount');
-      const size = payload.size === undefined ? (existed ? cache.info(key)?.size : undefined) : payload.size;
+      const size = payload.size === undefined && existed && cache.maxEntrySize ? cache.info(key)?.size : payload.size;
       if (exceedsEntrySize(cache, size)) throw new RangeError('invalid size');
       writeEntry(cache, key, next, { ttl: payload.ttl, size }, existed);
       recordKeyWrite(namespace, key, true);
@@ -407,29 +427,23 @@ export function dispatchOp(namespace: string, payload: ExecPayload, context: Dis
       const existing = getLock(key);
       const reqId = payload.requestId;
       const delivered = reqId ? existing?.resolved?.get(reqId) : undefined;
-      if (delivered) {
-        existing!.resolved!.delete(reqId!);
-        pruneFetchLock(namespace, key, existing);
-        getStats(namespace).hits += 1;
-        return { kind: 'value', value: delivered[0] };
-      }
-      if (payload.generation !== undefined && existing?.generation !== payload.generation) {
-        const value = caches.get(namespace)?.get(key);
-        if (value !== undefined) return { kind: 'value', value };
-        throw new Error(SUPERSEDED_ERROR);
-      }
-      const cache = getCache();
+      const revoked = payload.generation !== undefined && existing?.generation !== payload.generation;
+      // Never recreate a destroyed namespace on a revoked follower's poll.
+      const cache = revoked ? caches.get(namespace) : getCache();
       const now = Date.now();
-      if (!payload.forceRefresh) {
-        const value = cache.get(key);
-        const s = getStats(namespace);
+      if (delivered || revoked || !payload.forceRefresh) {
+        const value = delivered?.[0] ?? cache?.get(key);
         if (value !== undefined) {
-          if (reqId) existing?.followers.delete(reqId);
+          if (reqId) {
+            existing?.resolved?.delete(reqId);
+            existing?.followers.delete(reqId);
+          }
           pruneFetchLock(namespace, key, existing);
-          s.hits += 1;
+          getStats(namespace).hits += 1;
           return { kind: 'value', value };
         }
-        if (payload.generation === undefined) s.misses += 1;
+        if (revoked) throw new Error(SUPERSEDED_ERROR);
+        if (payload.generation === undefined) getStats(namespace).misses += 1;
         if (existing?.token && now - existing.claimedAt < FETCH_LEASE_MS) {
           if (reqId) {
             existing.followers.set(reqId, context.workerId);
@@ -439,12 +453,14 @@ export function dispatchOp(namespace: string, payload: ExecPayload, context: Dis
         }
       }
       const token = `fetch-${++primaryState.nextFetchToken}`;
+      // A promoted follower only knows its original generation if the reply is lost.
+      const generation = existing?.token || existing?.followers.size ? existing.generation : token;
       if (reqId) existing?.followers.delete(reqId);
       let nsLocks = fetchLocks.get(namespace);
       if (!nsLocks) fetchLocks.set(namespace, (nsLocks = new Map<NonNullish, FetchLock>()));
       nsLocks.set(key, {
         token,
-        generation: existing?.token || existing?.followers.size ? existing.generation : token,
+        generation,
         followers: existing?.followers ?? new Map<string, number | undefined>(),
         resolved: existing?.resolved,
         ownerWorkerId: context.workerId,
@@ -456,11 +472,13 @@ export function dispatchOp(namespace: string, payload: ExecPayload, context: Dis
     case 'fetchStore': {
       const key = requireKey(payload.key);
       const lock = getLock(key);
-      if (!lock || lock.token !== payload.token) return false;
+      if (!lock?.token || lock.token !== payload.token) return false;
       const value = requireValue(payload.value);
       const stored = writeEntry(getCache(), key, value, payload);
       if (stored) getStats(namespace).sets += 1;
-      else if (lock.followers.size) {
+      // A successful load belongs to its waiting callers even if the entry
+      // expires or is evicted before their next poll.
+      if (lock.followers.size) {
         const resolved = (lock.resolved ??= new Map());
         for (const [id, wid] of lock.followers) resolved.set(id, [value, wid]);
       }
@@ -473,7 +491,7 @@ export function dispatchOp(namespace: string, payload: ExecPayload, context: Dis
     case 'fetchAbort': {
       const key = requireKey(payload.key);
       const lock = getLock(key);
-      if (!lock || lock.token !== payload.token) return false;
+      if (!lock?.token || lock.token !== payload.token) return false;
       clearLeader(lock);
       pruneFetchLock(namespace, key, lock);
       return true;
@@ -539,36 +557,16 @@ export function dispatchOp(namespace: string, payload: ExecPayload, context: Dis
 
 export const hasOp = (list: string, op: string): boolean => list.includes(` ${op} `);
 
-export function buildInvalidation(
-  namespace: string,
-  payload: ExecPayload,
-  version: number,
-): InvalidationPush | undefined {
-  if (hasOp(' destroy clear purgeStale mSet mDelete load max ttl ', payload.op)) {
-    return { source: SOURCE, push: 'l1:invalidate-namespace', namespace, version };
-  }
-  const key = (payload as { key?: unknown }).key;
-  /* c8 ignore next -- all current version-bumping single-key ops validate a non-nullish key before this point. */
-  if (key === undefined || key === null) return undefined;
-  return { source: SOURCE, push: 'l1:invalidate', namespace, key, version };
+function onSendError(error: unknown): void {
+  if (error) debug('%s', error);
 }
 
 function sendToWorker(worker: Worker, msg: Response | InvalidationPush): void {
   if (!worker.isConnected()) return;
-  const onErr = (e: unknown) => {
-    if (e) debug('%s', e);
-  };
   try {
-    worker.send(msg, onErr);
+    worker.send(msg, onSendError);
   } catch (e) {
-    onErr(e);
-  }
-}
-
-function publishInvalidation(msg: InvalidationPush): void {
-  emitInvalidation(msg);
-  for (const worker of Object.values(cluster.workers ?? {})) {
-    if (worker) sendToWorker(worker, msg);
+    onSendError(e);
   }
 }
 
@@ -578,8 +576,8 @@ export function dispatchAndBroadcast(
   context: DispatchContext = {},
 ): DispatchResult<unknown> {
   const before = getNamespaceVersion(namespace);
-  const capture = hasOp(' set setIfAbsent mSet load incr decr fetchStore max ', payload.op)
-    ? { namespace, keys: [] as NonNullish[] }
+  const capture: PrimaryState['activeEvictions'] = hasOp(' set setIfAbsent incr decr fetchStore ', payload.op)
+    ? { namespace }
     : undefined;
   const previousCapture = primaryState.activeEvictions;
   primaryState.activeEvictions = capture;
@@ -591,30 +589,48 @@ export function dispatchAndBroadcast(
     primaryState.activeEvictions = previousCapture;
     after = getNamespaceVersion(namespace);
     if (after !== before) {
-      const msg = buildInvalidation(namespace, payload, after);
-      if (msg) publishInvalidation(msg);
-      // A single-key write can evict other entries. Fence those keys too,
-      // without clearing unrelated hot L1 entries in the namespace.
-      if (msg?.push !== 'l1:invalidate-namespace') {
-        for (const key of capture?.keys ?? []) {
-          publishInvalidation({ source: SOURCE, push: 'l1:invalidate', namespace, key, version: after });
-        }
+      // Single-key writes and deletes validate their key before bumping the
+      // version. Bulk operations need only one namespace-wide push.
+      const targeted = (capture || payload.op === 'delete') && 'key' in payload;
+      const pushKey = (key: unknown): InvalidationPush => ({
+        source: SOURCE,
+        push: 'l1:invalidate',
+        namespace,
+        key,
+        version: after,
+      });
+      const messages: InvalidationPush[] = [
+        targeted
+          ? pushKey(payload.key)
+          : { source: SOURCE, push: 'l1:invalidate-namespace', namespace, version: after },
+      ];
+      if (capture?.keys) for (const key of capture.keys) messages.push(pushKey(key));
+      // Queue the whole mutation before a synchronous listener can start the next one.
+      for (const worker of Object.values(cluster.workers ?? {})) {
+        if (worker) for (const msg of messages) sendToWorker(worker, msg);
       }
+      for (const msg of messages) emitInvalidation(msg, context.sender);
     }
     // Keep the final version in this response and push, then release metadata
     // unless a reentrant invalidation listener already recreated the namespace.
     if (payload.op === 'destroy' && versions.get(namespace) === after) versions.delete(namespace);
   }
   const result: DispatchResult<unknown> = { value, version: after };
-  if (capture?.keys.length) result.evictedKeys = capture.keys;
-  if (payload.includeTTL) {
+  if (capture?.keys) result.evictedKeys = capture.keys;
+  // Listeners can synchronously replace the entry. Never attach metadata
+  // sampled from a later mutation to this operation's response.
+  if (payload.includeTTL && getNamespaceVersion(namespace) === after) {
     const keys = payload.op === 'mGet' ? payload.keys : 'key' in payload ? [payload.key] : [];
     const cache = caches.get(namespace);
     result.ttls = keys.map((key) => {
       const info = cache?.info(requireKey(key));
+      // A follower may be owed a value from before a later refresh.
+      if (payload.op === 'fetchClaim' && !Object.is(info?.value, (value as { value?: unknown }).value)) return 0;
       return info ? (info.ttl ?? null) : 0;
     });
-    if (value === true && (payload.op === 'set' || payload.op === 'fetchStore')) result.l1Value = payload.value;
+    if (value === true && (result.ttls[0] ?? Infinity) > 0 && (payload.op === 'set' || payload.op === 'fetchStore')) {
+      result.l1Value = payload.value;
+    }
   }
   return result;
 }

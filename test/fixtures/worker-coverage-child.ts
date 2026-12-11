@@ -22,7 +22,13 @@ async function exerciseSiblingInvalidations() {
     assert.equal(reader.localStats()!.hits, hits + 1);
   };
   try {
+    let events = 0;
+    reader.on('l1:invalidate', () => events++);
     await writer.set('key', 'before');
+    assert.equal(events, 1, 'one primary write should produce one invalidation');
+    await writer.max(10);
+    await writer.ttl(60_000);
+    assert.equal(events, 1, 'unchanged settings must not produce invalidations');
     await warm('key', 'before');
     let invalidations = reader.localStats()!.invalidations;
     assert.equal(await writer.delete('missing'), false);
@@ -174,6 +180,33 @@ async function exerciseWorkerL1SnapshotAndCounterJsonIpc() {
     localL1: { experimental: true, ttl: 5000 },
   });
   try {
+    const objectCache = await LRUCacheClustered.getInstance<object, string>({ namespace, max: 10 });
+    await assert.rejects(
+      objectCache.fetch(null as never, () => assert.fail('fetcher ran')),
+      /cache key must not be null or undefined/,
+    );
+    await assert.rejects(
+      objectCache.fetch({ id: 1 }, () => assert.fail('fetcher ran')),
+      /primitive key/,
+    );
+    // Older primaries may omit the admitted value on writes or the TTL on reads.
+    const client = getDefaultClient();
+    const send = client.sendToPrimaryWithMeta;
+    client.sendToPrimaryWithMeta = async <T>(...args: Parameters<typeof send>) => {
+      const response = await send<T>(...args);
+      if (args[1].op === 'get') delete response.ttls;
+      else delete response.l1Value;
+      return response;
+    };
+    try {
+      assert.equal(await cache.set('legacy', 7, { updateL1: true }), true);
+      assert.equal(cache.localStats()?.size, 0);
+      assert.equal(await cache.get('legacy'), 7);
+      assert.equal(cache.localStats()?.size, 0, 'a missing TTL must prevent the fill');
+    } finally {
+      client.sendToPrimaryWithMeta = send;
+    }
+    assert.equal(await cache.get('legacy'), 7);
     // Mutating the caller's object while set({ updateL1: true }) is in flight must not diverge L1 from primary.
     const obj = { nested: 1 };
     const pSet = cache.set('obj', obj, { updateL1: true });

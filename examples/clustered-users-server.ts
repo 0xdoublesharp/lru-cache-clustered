@@ -68,6 +68,7 @@ async function startWorker(): Promise<void> {
   // getInstance() makes worker startup fail fast if the primary cannot create
   // or validate the shared namespace for this cache.
   const cache = await LRUCacheClustered.getInstance<string, UserRecord>({
+    failsafe: 'reject',
     namespace: 'example-users',
     max: 1_000,
     ttl: CACHE_TTL_MS,

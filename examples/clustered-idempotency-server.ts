@@ -38,12 +38,15 @@ function writeJson(res: ServerResponse, statusCode: number, body: unknown): void
 
 function writeError(res: ServerResponse, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  writeJson(res, 500, { error: 'internal_error', message });
+  if (error instanceof MissingParameter) writeJson(res, 400, { error: 'missing_parameter', message });
+  else writeJson(res, 500, { error: 'internal_error', message });
 }
+
+class MissingParameter extends Error {}
 
 function requireParam(url: URL, name: string): string {
   const value = url.searchParams.get(name)?.trim();
-  if (!value) throw new Error(`Missing required query parameter: ${name}`);
+  if (!value) throw new MissingParameter(`Missing required query parameter: ${name}`);
   return value;
 }
 
@@ -70,6 +73,7 @@ async function startWorker(): Promise<void> {
   // All workers compete on the same namespace, which lets the primary act as
   // the single arbiter for "has this request key already been claimed?".
   const cache = await LRUCacheClustered.getInstance<string, JobRecord>({
+    failsafe: 'reject',
     namespace: 'example-idempotency',
     max: 10_000,
     ttl: IDEMPOTENCY_TTL_MS,
@@ -106,6 +110,10 @@ async function startWorker(): Promise<void> {
           return;
         }
 
+        if (!['/status', '/reset', '/submit'].includes(url.pathname)) {
+          writeJson(res, 404, { error: 'not_found' });
+          return;
+        }
         const idempotencyKey = requireParam(url, 'key');
         const key = `idem:${idempotencyKey}`;
 
@@ -128,11 +136,6 @@ async function startWorker(): Promise<void> {
             servedBy: { pid: process.pid, workerId: cluster.worker?.id },
             deleted: await cache.delete(key),
           });
-          return;
-        }
-
-        if (url.pathname !== '/submit') {
-          writeJson(res, 404, { error: 'not_found' });
           return;
         }
 

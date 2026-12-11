@@ -153,6 +153,7 @@ void test('follower revocation and own TTL-only evictions survive worker IPC', {
     assert.deepEqual(results[5], { victimMissing: true, hot: 'hot', retainedHit: true });
     assert.equal(results[6]?.timeoutMessage, 'IPC timeout');
     assert.match(String(results[6]?.cleanup), /superseded.*no current value/i);
+    assert.deepEqual(results[7], { claim: { kind: 'value', value: 'computed' }, ttls: [0] });
   } finally {
     if (!worker.isDead()) worker.kill();
   }

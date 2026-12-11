@@ -1,6 +1,6 @@
 import { makeDebug, type InvalidationPush } from './messages.js';
 
-type Handler = (msg: InvalidationPush) => void;
+type Handler = (msg: InvalidationPush, sender?: object) => void;
 const key = Symbol.for('lru-cache-clustered.invalidations');
 const subscribers = ((globalThis as Record<PropertyKey, unknown>)[key] ??= new Map<string, Set<Handler>>()) as Map<
   string,
@@ -18,10 +18,15 @@ export function subscribeMap<T>(map: Map<string, Set<T>>, namespace: string, han
   };
 }
 
-export function emitMap(map: Map<string, Set<Handler>>, msg: InvalidationPush, log = debug): void {
-  for (const handler of map.get(msg.namespace) ?? []) {
+export function emitMap(map: Map<string, Set<Handler>>, msg: InvalidationPush, log = debug, sender?: object): void {
+  const handlers = map.get(msg.namespace);
+  if (!handlers) return;
+  // A callback may destroy and reuse its cache. A live Set iterator would
+  // keep visiting the new subscriptions for the very same invalidation.
+  for (const handler of [...handlers]) {
+    if (!handlers.has(handler)) continue;
     try {
-      handler(msg);
+      handler(msg, sender);
     } catch (error) {
       log('%s', error);
     }
@@ -31,4 +36,5 @@ export function emitMap(map: Map<string, Set<Handler>>, msg: InvalidationPush, l
 export const subscribeInvalidations = (namespace: string, handler: Handler): (() => void) =>
   subscribeMap(subscribers, namespace, handler);
 
-export const emitInvalidation = (msg: InvalidationPush): void => emitMap(subscribers, msg);
+export const emitInvalidation = (msg: InvalidationPush, sender?: object): void =>
+  emitMap(subscribers, msg, debug, sender);

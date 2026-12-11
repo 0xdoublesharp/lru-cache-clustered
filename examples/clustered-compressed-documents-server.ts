@@ -35,12 +35,15 @@ function writeJson(res: ServerResponse, statusCode: number, body: unknown): void
 
 function writeError(res: ServerResponse, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  writeJson(res, 500, { error: 'internal_error', message });
+  if (error instanceof MissingParameter) writeJson(res, 400, { error: 'missing_parameter', message });
+  else writeJson(res, 500, { error: 'internal_error', message });
 }
+
+class MissingParameter extends Error {}
 
 function requireParam(url: URL, name: string): string {
   const value = url.searchParams.get(name)?.trim();
-  if (!value) throw new Error(`Missing required query parameter: ${name}`);
+  if (!value) throw new MissingParameter(`Missing required query parameter: ${name}`);
   return value;
 }
 
@@ -74,6 +77,7 @@ async function startWorker(): Promise<void> {
   // Encoding to a base64 string keeps the wire format Buffer-safe across
   // worker boundaries while still letting the primary store a compact form.
   const rawCache = await LRUCacheClustered.getInstance<string, string>({
+    failsafe: 'reject',
     namespace: 'example-compressed-documents',
     max: 1_000,
     ttl: DOCUMENT_TTL_MS,
@@ -99,7 +103,7 @@ async function startWorker(): Promise<void> {
               stats: `http://${HOST}:${PORT}/stats`,
             },
             notes: [
-              'Documents are stored in the primary as gzipped Buffers and decoded back on read.',
+              'The primary stores base64-encoded gzip data. Reads return the decoded document.',
               'The response reports both the original JSON size and the compressed size.',
             ],
           });
@@ -115,6 +119,10 @@ async function startWorker(): Promise<void> {
           return;
         }
 
+        if (!['/delete', '/store', '/document'].includes(url.pathname)) {
+          writeJson(res, 404, { error: 'not_found' });
+          return;
+        }
         const id = requireParam(url, 'id');
         const key = `doc:${id}`;
 
@@ -163,29 +171,23 @@ async function startWorker(): Promise<void> {
           return;
         }
 
-        if (url.pathname === '/document') {
-          const record = await cache.get(key);
-          if (!record) {
-            writeJson(res, 404, { error: 'document_not_found', id });
-            return;
-          }
-
-          const raw = await rawCache.get(key);
-          const jsonBytes = Buffer.byteLength(JSON.stringify(record), 'utf8');
-          const storedBytes = raw?.length ?? 0;
-
-          writeJson(res, 200, {
-            servedBy: { pid: process.pid, workerId: cluster.worker?.id },
-            record,
-            jsonBytes,
-            storedBytes,
-            compressionRatio: storedBytes === 0 ? 0 : Number((jsonBytes / storedBytes).toFixed(2)),
-            ttlMs: await cache.getRemainingTTL(key),
-          });
+        const record = await cache.get(key);
+        if (!record) {
+          writeJson(res, 404, { error: 'document_not_found', id });
           return;
         }
 
-        writeJson(res, 404, { error: 'not_found' });
+        const raw = await rawCache.get(key);
+        const jsonBytes = Buffer.byteLength(JSON.stringify(record), 'utf8');
+        const storedBytes = raw?.length ?? 0;
+        writeJson(res, 200, {
+          servedBy: { pid: process.pid, workerId: cluster.worker?.id },
+          record,
+          jsonBytes,
+          storedBytes,
+          compressionRatio: storedBytes === 0 ? 0 : Number((jsonBytes / storedBytes).toFixed(2)),
+          ttlMs: await cache.getRemainingTTL(key),
+        });
       } catch (error) {
         writeError(res, error);
       }

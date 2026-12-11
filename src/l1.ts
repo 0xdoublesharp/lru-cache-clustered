@@ -14,7 +14,8 @@ export type L1Stats = {
   ipcAvoided: number;
 };
 
-export type L1Read = { version: number; cancelled: boolean; release: () => void };
+// A local cancellation raises the minimum acceptable version to Infinity.
+export type L1Read = { encodedKey: string; version: number; release: () => void };
 
 type L1Envelope<V> = {
   value: V;
@@ -77,7 +78,7 @@ export class LocalL1Cache<V extends {} = {}> {
   readonly #ttl?: number;
   #latestSeen = 0;
   readonly #pending = new Map<string, Set<L1Read>>();
-  readonly #stats: Omit<L1Stats, 'size' | 'ipcAvoided'> = {
+  readonly #stats: Omit<L1Stats, 'size'> = {
     enabled: true,
     hits: 0,
     misses: 0,
@@ -85,6 +86,7 @@ export class LocalL1Cache<V extends {} = {}> {
     invalidations: 0,
     evictions: 0,
     staleHits: 0,
+    ipcAvoided: 0,
   };
   readonly #emit: L1EmitFn;
 
@@ -108,10 +110,14 @@ export class LocalL1Cache<V extends {} = {}> {
     });
   }
 
-  get(encodedKey: string, eventKey: unknown = encodedKey, mode: 'get' | 'peek' | 'has' = 'get'): V | undefined {
+  get(
+    encodedKey: string,
+    eventKey: unknown = encodedKey,
+    mode: 'get' | 'peek' | 'has' | 'batch' = 'get',
+  ): V | undefined {
     const status: { returnedStale?: true } = {};
     let entry =
-      mode === 'get'
+      mode === 'get' || mode === 'batch'
         ? this.#cache.get(encodedKey, { status })
         : this.#cache.peek(encodedKey, { allowStale: mode !== 'has' && this.#cache.allowStale });
     if (mode === 'peek' && entry && this.#cache.getRemainingTTL(encodedKey) < 0) status.returnedStale = true;
@@ -123,11 +129,12 @@ export class LocalL1Cache<V extends {} = {}> {
         // Neither a local sliding TTL nor allowStale may extend the primary's
         // expiration deadline or revive a value invalidated by a write.
         s.staleHits += 1;
-        this.#emit('stale-hit', { key: entry.key });
+        const key = entry.key;
         if (expired) {
           this.#cache.delete(encodedKey);
           entry = undefined;
         }
+        this.#emit('stale-hit', { key });
       }
     }
     if (!entry) {
@@ -136,8 +143,13 @@ export class LocalL1Cache<V extends {} = {}> {
       return undefined;
     }
     s.hits += 1;
+    if (mode !== 'batch') this.recordLocalRead();
     this.#emit('hit', { key: entry.key });
     return entry.value;
+  }
+
+  recordLocalRead(): void {
+    this.#stats.ipcAvoided++;
   }
 
   set(
@@ -149,18 +161,14 @@ export class LocalL1Cache<V extends {} = {}> {
     read?: L1Read,
   ): void {
     const existing = this.#cache.peek(encodedKey, { allowStale: true });
-    if (
-      version < this.#latestSeen ||
-      (existing && version < existing.version) ||
-      (read && (read.cancelled || version < read.version))
-    ) {
+    if (version < Math.max(this.#latestSeen, existing?.version ?? 0, read?.version ?? 0)) {
       // Don't store an entry already known to be stale.
       return;
     }
     let setOpts: { ttl: number } | undefined;
     let expiresAt: number | undefined;
     if (Number.isFinite(ttl)) {
-      const capped = this.#ttl === undefined ? (ttl as number) : Math.min(ttl as number, this.#ttl);
+      const capped = Math.min(ttl as number, this.#ttl ?? Infinity);
       if (capped <= 0) return;
       setOpts = { ttl: capped };
       expiresAt = perfNow() + (ttl as number);
@@ -171,29 +179,29 @@ export class LocalL1Cache<V extends {} = {}> {
   }
 
   trackRead(encodedKey: string): L1Read {
-    const read = { version: this.#latestSeen, cancelled: false } as L1Read;
+    const read = { encodedKey, version: this.#latestSeen } as L1Read;
     read.release = subscribeMap(this.#pending, encodedKey, read);
     return read;
   }
 
-  delete(encodedKey: string, eventKey: unknown = encodedKey, emit = true, version?: number): void {
-    for (const read of this.#pending.get(encodedKey) ?? []) {
-      if (version === undefined) read.cancelled = true;
-      else read.version = Math.max(read.version, version);
-    }
+  delete(encodedKey: string, eventKey: unknown = encodedKey, emit = true, version = Infinity): void {
     const entry = this.#cache.peek(encodedKey, { allowStale: true });
-    if (entry && (version === undefined || entry.version < version) && this.#cache.delete(encodedKey)) {
-      this.#stats.invalidations += 1;
-      if (emit) this.#emit('invalidate', { key: eventKey, reason: 'self' });
+    try {
+      if (entry && entry.version < version && this.#cache.delete(encodedKey)) {
+        this.#stats.invalidations += 1;
+        if (emit) this.#emit('invalidate', { key: eventKey, reason: 'self' });
+      }
+    } finally {
+      // Include reads started by a listener even if a later listener throws.
+      for (const read of this.#pending.get(encodedKey) ?? []) {
+        read.version = Math.max(read.version, version);
+      }
     }
   }
 
   clear(emit = true, version?: number): void {
     let invalidated = false;
     if (version === undefined) {
-      for (const pending of this.#pending.values()) {
-        for (const read of pending) read.cancelled = true;
-      }
       invalidated = this.#cache.size > 0;
       this.#cache.clear();
     } else {
@@ -207,7 +215,15 @@ export class LocalL1Cache<V extends {} = {}> {
       }
     }
     if (invalidated) this.#stats.invalidations += 1;
-    if (emit) this.#emit('invalidate', { key: '*', reason: 'clear' });
+    try {
+      if (emit) this.#emit('invalidate', { key: '*', reason: 'clear' });
+    } finally {
+      if (version === undefined) {
+        for (const pending of this.#pending.values()) {
+          for (const read of pending) read.version = Infinity;
+        }
+      }
+    }
   }
 
   advanceLatestSeen(version: number): void {
@@ -219,7 +235,7 @@ export class LocalL1Cache<V extends {} = {}> {
   }
 
   stats(): L1Stats {
-    return { ...this.#stats, size: this.#cache.size, ipcAvoided: this.#stats.hits };
+    return { ...this.#stats, size: this.#cache.size };
   }
 
   // For tests / explicit teardown.

@@ -62,6 +62,7 @@ function startPrimary(): void {
 
 async function startWorker(): Promise<void> {
   const cache = await LRUCacheClustered.getInstance<string, ProductRecord>({
+    failsafe: 'reject',
     namespace: 'example-l1-controls-products',
     max: 10_000,
     ttl: CACHE_TTL_MS,

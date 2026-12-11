@@ -24,7 +24,7 @@ inductive ClaimOutcome (V : Type) where
   | superseded
   deriving Repr, DecidableEq
 
-/-- Explicit mutation (`set`, `delete`, `clear`, `destroy`, `evict`) supersedes the lock. -/
+/-- Explicit mutation (`set`, `delete`, `clear`, `destroy`) supersedes the lock. -/
 def supersedeLock {V : Type} (s : NamespaceState V) : NamespaceState V :=
   { s with lock := none }
 
@@ -37,19 +37,25 @@ def applyDelete {V : Type} (s : NamespaceState V) : NamespaceState V :=
 def applyDestroy {V : Type} (s : NamespaceState V) : NamespaceState V :=
   { s with existsNs := false, cached := none, lock := none }
 
-/-- `dispatchOp(..., 'fetchStore')` (`src/primary.ts`). When `admitted = false`
-    (oversize entry) and followers are waiting, their owed results are recorded
-    per-follower in `lock.resolved` so a subsequent `forceRefresh` cannot discard them. -/
+/-- Expiry and capacity eviction preserve completed results. Only eviction
+    also revokes a refresh that is still running. -/
+def loseEntry {V : Type} (s : NamespaceState V) (evicted : Bool) : NamespaceState V :=
+  let lock :=
+    if evicted then
+      s.lock.bind fun lk =>
+        if lk.resolved.isEmpty then none
+        else some { lk with token := none, generation := 0, ownerRequestId := none, followers := [] }
+    else s.lock
+  { s with cached := none, lock := lock }
+
+/-- `fetchStore` records results for registered followers independently of admission. -/
 def fetchStore {V : Type} (s : NamespaceState V) (tok : Nat) (v : V) (admitted : Bool := true) :
     Bool × NamespaceState V :=
   match s.lock with
   | some lk =>
     if lk.token == some tok then
       let nextResolved :=
-        if !admitted && !lk.followers.isEmpty then
-          lk.followers.map (fun r => (r, v)) ++ lk.resolved.filter (fun p => !lk.followers.contains p.1)
-        else
-          lk.resolved
+        lk.followers.map (fun r => (r, v)) ++ lk.resolved.filter (fun p => !lk.followers.contains p.1)
       let nextLock :=
         if nextResolved.isEmpty then none
         else some { lk with token := none, ownerRequestId := none, followers := [], resolved := nextResolved }
@@ -252,6 +258,17 @@ theorem oversize_fetchStore_delivers_to_follower_and_prunes {V : Type}
     let (outcome, sFinal) := fetchClaim sStored followerReq (some gen) false true
     ok = true ∧ outcome = ClaimOutcome.value v ∧ sFinal.cached = none ∧ sFinal.lock = none := by
   simp [fetchStore, fetchClaim, hLock]
+
+/-- Capacity eviction or expiry after an admitted store cannot lose a follower result. -/
+theorem admitted_fetchStore_survives_entry_loss {V : Type}
+    (s : NamespaceState V) (tok gen leaderReq followerReq : Nat) (v : V) (evicted : Bool)
+    (hLock : s.lock = some {
+      token := some tok, generation := gen, ownerRequestId := some leaderReq, followers := [followerReq]
+    }) :
+    let (_, sStored) := fetchStore s tok v true
+    let (outcome, sFinal) := fetchClaim (loseEntry sStored evicted) followerReq (some gen) false true
+    outcome = ClaimOutcome.value v ∧ sFinal.cached = none ∧ sFinal.lock = none := by
+  cases evicted <;> simp [fetchStore, loseEntry, fetchClaim, hLock]
 
 /-- Even if a `forceRefresh` claim starts and stores a different value before the registered
     follower polls, the follower still receives its owed oversize result and prunes the lock. -/

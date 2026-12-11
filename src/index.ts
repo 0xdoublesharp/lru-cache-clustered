@@ -5,7 +5,6 @@ import {
   cluster,
   FETCH_LEASE_MS,
   SUPERSEDED_ERROR,
-  buildInvalidation,
   dispatchAndBroadcast,
   getOrCreateCache,
   getNamespaceVersion,
@@ -14,7 +13,7 @@ import {
   type ExecPayload,
 } from './primary.js';
 import { getDefaultClient } from './worker.js';
-import { subscribeInvalidations, emitInvalidation } from './invalidation.js';
+import { subscribeInvalidations } from './invalidation.js';
 import {
   perfNow,
   type InvalidationPush,
@@ -83,39 +82,23 @@ interface InternalOptions {
 }
 
 type NormalizedL1 = {
-  max: number;
+  max?: number;
   maxSize?: number;
   ttl: number;
-  updateAgeOnGet: boolean;
-  allowStale: boolean;
+  updateAgeOnGet?: boolean;
+  allowStale?: boolean;
   invalidation: 'broadcast' | 'ttl-only';
   methods: { get: boolean; has: boolean; fetch: boolean };
 };
 
-function shouldEmitLocalInvalidation(payload: ExecPayload, value: unknown): boolean {
-  const { op } = payload;
-  if (op === 'max' || op === 'ttl') return typeof payload.value === 'number';
-  return (
-    hasOp(' set mSet mDelete clear load incr decr ', op) ||
-    (value === true && hasOp(' delete setIfAbsent purgeStale fetchStore destroy ', op))
-  );
-}
+type L1Listener<K> = (payload: { namespace: string; key: K | '*'; version?: number; reason?: string }) => void;
 
 function normalizeL1(
   raw: false | LocalL1Options | undefined,
   primary: SerializableLruOptions,
 ): NormalizedL1 | undefined {
   if (!raw || raw.enabled === false) return undefined;
-  const {
-    experimental,
-    ttl: rawTtl,
-    max = 1_000,
-    maxSize,
-    updateAgeOnGet = true,
-    allowStale = false,
-    invalidation = 'broadcast',
-    methods: m,
-  } = raw;
+  const { experimental, ttl: rawTtl, invalidation = 'broadcast', methods: m } = raw;
   if (!experimental) throw new Error('localL1 requires experimental: true');
   if (rawTtl !== undefined && (!Number.isFinite(rawTtl) || rawTtl <= 0)) {
     throw new TypeError('invalid localL1.ttl');
@@ -123,11 +106,8 @@ function normalizeL1(
   const primaryTtl = primary.ttl || Infinity;
   const ttl = Math.max(1, Math.floor(Math.min(rawTtl ?? Math.max(100, Math.min(primaryTtl * 0.1, 5_000)), primaryTtl)));
   return {
-    max,
-    maxSize,
+    ...raw,
     ttl,
-    updateAgeOnGet,
-    allowStale,
     invalidation,
     methods: { get: !m || !!m.get, has: !m || !!m.has, fetch: !m || !!m.fetch },
   };
@@ -160,8 +140,7 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
   readonly #emitter = new EventEmitter();
   readonly #l1?: LocalL1Cache<V & NonNullish>;
   readonly #l1Config?: NormalizedL1;
-  #unsubscribeL1?: () => void;
-  #publishingOwnMutation = false;
+  #unsubscribe?: () => void;
   #destroyEpoch = 0;
 
   constructor(options: LRUCacheClusterOptions & InternalOptions = {}) {
@@ -185,7 +164,7 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
     if (cluster.isPrimary) {
       getOrCreateCache(this.namespace, this.#lruOptions);
       this.#l1?.advanceLatestSeen(getNamespaceVersion(this.namespace));
-      this.#installL1Subscription();
+      this.#installInvalidations();
     }
     // Swallow rejection so consumers can `await cache.ready` purely for
     // ordering without unhandled-rejection noise.
@@ -231,9 +210,7 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
         { op: 'set', key, value, ttl: opts?.ttl, size: opts?.size, includeTTL: updateL1 },
         this.failsafe,
       );
-      if (updateL1 && r.value) {
-        this.#setLocalFromPrimary(key, r.l1Value as V, r, read);
-      }
+      this.#setLocalFromPrimary(key, r.l1Value as V, r, read);
       return r.value;
     } finally {
       read?.release();
@@ -260,46 +237,41 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
   async mGet(keys: K[], opts?: ReadOptions): Promise<Map<K, V | undefined>> {
     const values = new Map<K, V | undefined>();
     const useL1 = !!this.#l1Config?.methods.get && !opts?.bypassL1;
-    const remainingKeys: K[] = useL1 ? [] : keys;
-    if (useL1) {
-      for (const k of keys) {
-        const hit = this.#getLocal(k);
-        if (hit !== undefined) values.set(k, hit);
-        else remainingKeys.push(k);
-      }
+    // Reserve each position before awaiting IPC. The caller may reuse its
+    // input array, and a duplicate key should consume a stale hit only once.
+    const remainingKeys: K[] = [];
+    for (const k of keys) {
+      if (values.has(k)) continue;
+      const hit = useL1 ? this.#getLocal(k, 'batch') : undefined;
+      values.set(k, hit);
+      if (hit === undefined) remainingKeys.push(k);
     }
-    // Hits were inserted in input order, so a fully warm batch is ready.
-    if (remainingKeys.length === 0) return values;
+    if (!remainingKeys.length) {
+      if (values.size) this.#l1!.recordLocalRead();
+      return values;
+    }
 
-    const reads = useL1
-      ? new Map([...new Set(remainingKeys)].map((key) => [key, this.#trackLocalRead(key)]))
-      : undefined;
+    const reads = useL1 ? remainingKeys.map((key) => this.#trackLocalRead(key)) : undefined;
     try {
       const r = await this.#dispatchWithMeta<Array<[K, V | undefined]> | undefined>(
         { op: 'mGet', keys: remainingKeys, includeTTL: useL1 },
         this.failsafe,
       );
-      // Default cluster IPC uses JSON serialization, which rewrites
-      // `undefined` inside arrays to `null`. Cache values are non-nullish, so
-      // a null on this wire can only mean "the primary returned undefined for
-      // a missing key". Normalize so the public Map<K, V | undefined> contract
-      // holds in both primary and worker mode. The `?? []` covers the
-      // failsafe='resolve' + IPC timeout case where dispatch resolves to
-      // undefined; matches the previous `new Map(undefined)` empty-Map result.
-      (r.value ?? []).forEach(([k, v], index) => {
-        const value = v === null ? undefined : v;
-        values.set(k, value);
-        if (useL1 && value !== undefined) {
-          this.#setLocalFromPrimary(k, value, r, reads?.get(k), index);
-        }
-      });
-      const out = new Map<K, V | undefined>();
-      for (const k of keys) {
-        if (values.has(k)) out.set(k, values.get(k));
+      // On timeout only return known local hits. JSON IPC represents
+      // missing values inside the batch as null.
+      if (!r.value) {
+        for (const k of remainingKeys) values.delete(k);
+      } else {
+        r.value.forEach(([, v], index) => {
+          const k = remainingKeys[index]!;
+          const value = v ?? undefined;
+          values.set(k, value);
+          this.#setLocalFromPrimary(k, value, r, reads?.[index], index);
+        });
       }
-      return out;
+      return values;
     } finally {
-      if (reads) for (const read of reads.values()) read?.release();
+      if (reads) for (const read of reads) read?.release();
     }
   }
   mSet(entries: Iterable<MSetEntry<K, V>>, opts?: WriteOptions): Promise<void> {
@@ -362,8 +334,7 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
   destroy(): Promise<boolean> {
     this.#destroyEpoch += 1;
     this.#inFlight.clear();
-    this.#unsubscribeL1?.();
-    this.#unsubscribeL1 = undefined;
+    this.#stopListening();
     this.#l1?.destroy();
     return this.#dispatch<boolean>({ op: 'destroy' });
   }
@@ -378,22 +349,23 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
     return this.#l1?.stats();
   }
 
-  on(event: string, listener: (...args: unknown[]) => void): this {
+  on(event: string, listener: L1Listener<K>): this {
     this.#emitter.on(event, listener);
     return this;
   }
 
-  off(event: string, listener: (...args: unknown[]) => void): this {
+  off(event: string, listener: L1Listener<K>): this {
     this.#emitter.off(event, listener);
     return this;
   }
 
-  once(event: string, listener: (...args: unknown[]) => void): this {
+  once(event: string, listener: L1Listener<K>): this {
     this.#emitter.once(event, listener);
     return this;
   }
 
   clearLocal(): void {
+    this.#forgetFlight();
     this.#l1?.clear();
   }
 
@@ -447,6 +419,9 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
   }
 
   async fetch(key: K, fetcher: (key: K) => Promise<V> | V, opts?: FetchOptions): Promise<V> {
+    // Each IPC hop clones objects, so the store could never find its claim.
+    if (cluster.isWorker && key !== null && typeof key === 'object')
+      throw new TypeError('worker fetch requires a primitive key');
     const bypass = opts?.bypassL1;
     const useFetchL1 = !!this.#l1Config?.methods.fetch && !bypass;
     if (!opts?.forceRefresh && !bypass) {
@@ -484,7 +459,7 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
 
         if (claim.kind === 'value') {
           generation = undefined; // The primary has released this follower.
-          if (useFetchL1) this.#setLocalFromPrimary(key, claim.value, response, read);
+          this.#setLocalFromPrimary(key, claim.value, response, read);
           return claim.value;
         }
         if (claim.kind === 'leader') {
@@ -504,12 +479,12 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
               if (newer === undefined) throw new Error(SUPERSEDED_ERROR);
               return newer;
             }
-            generation = undefined; // Successful store removes the entire group.
+            generation = undefined; // The primary has released this leader.
             // Populate the leader's L1 with the primary-acknowledged value and
             // version returned by fetchStore. bypassL1 skips the populate so the
             // caller sees the fresh L2 result without repopulating their L1.
             this.#deleteLocal(key, useFetchL1 ? stored.version : undefined);
-            if (useFetchL1) this.#setLocalFromPrimary(key, stored.l1Value as V, stored, read);
+            this.#setLocalFromPrimary(key, stored.l1Value as V, stored, read);
             return v;
           } catch (error) {
             try {
@@ -529,12 +504,13 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
 
     slot = { promise: run(), startedAt: Date.now() };
     this.#inFlight.set(key, slot);
+    this.#installInvalidations();
     try {
       return await slot.promise;
     } finally {
       // Identity check — a newer forceRefresh fetch may have replaced our
       // slot. Only clear if this slot is still current.
-      if (this.#inFlight.get(key) === slot) this.#inFlight.delete(key);
+      if (this.#inFlight.get(key) === slot) this.#forgetFlight(key);
       read?.release();
       if (generation !== undefined || claimPending) {
         try {
@@ -552,7 +528,7 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
   ): Promise<NonNullable<SerializableLruOptions[O]>> {
     const next = await this.#dispatch<NonNullable<SerializableLruOptions[O]>>({ op, value } as ExecPayload);
     if (next !== undefined) this.#lruOptions[op] = next;
-    if (value !== undefined && op !== 'allowStale') this.#clearLocal();
+    if (value !== undefined && op !== 'allowStale' && this.#l1Config?.invalidation === 'ttl-only') this.clearLocal();
     return next;
   }
 
@@ -560,7 +536,7 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
     const epoch = this.#destroyEpoch;
     const r = await this.#dispatchWithMeta<{ version: number }>({ op: 'init', options: this.#lruOptions }, 'reject');
     this.#l1?.advanceLatestSeen(r.value.version);
-    if (this.#destroyEpoch === epoch) this.#installL1Subscription();
+    if (this.#destroyEpoch === epoch) this.#installInvalidations();
   }
 
   async #readLocal(op: 'get' | 'peek', key: K, opts?: ReadOptions): Promise<V | undefined> {
@@ -572,51 +548,54 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
     const read = useL1 ? this.#trackLocalRead(key) : undefined;
     try {
       const r = await this.#dispatchWithMeta<V | undefined>({ op, key, includeTTL: useL1 }, this.failsafe);
-      if (useL1 && r.value !== undefined) this.#setLocalFromPrimary(key, r.value, r, read);
+      this.#setLocalFromPrimary(key, r.value, r, read);
       return r.value;
     } finally {
       read?.release();
     }
   }
 
-  #installL1Subscription(): void {
-    if (this.#l1Config?.invalidation !== 'broadcast' || this.#unsubscribeL1) return;
-    const handle = (msg: InvalidationPush) => {
-      try {
-        if (!this.#publishingOwnMutation) {
-          this.#emitter.emit('l1:invalidate', {
-            namespace: this.namespace,
-            key: msg.push === 'l1:invalidate' ? msg.key : '*',
-            reason: 'broadcast',
-          });
-        }
-      } finally {
-        // Event handlers may throw. They must not prevent coherence updates.
-        if (msg.push === 'l1:invalidate') this.#deleteLocal(msg.key as K, msg.version);
-        else {
-          this.#inFlight.clear();
-          this.#l1!.clear(false, msg.version);
-        }
-      }
-    };
-    const unsubscribeLocal = subscribeInvalidations(this.namespace, handle);
-    const unsubscribeIpc = cluster.isPrimary
-      ? undefined
-      : getDefaultClient().subscribeInvalidations(this.namespace, handle);
-    this.#unsubscribeL1 = () => {
-      unsubscribeLocal();
-      unsubscribeIpc?.();
-    };
+  #stopListening(): void {
+    this.#unsubscribe?.();
+    this.#unsubscribe = undefined;
   }
 
-  #setLocalFromPrimary(key: K, value: V, response: LocalResponse<unknown>, read?: L1Read, index = 0): void {
-    const enc = encodeL1KeyOrUndefined(key);
+  #forgetFlight(key?: K): void {
+    if (key === undefined) this.#inFlight.clear();
+    else this.#inFlight.delete(key);
+    if (!this.#inFlight.size && this.#l1Config?.invalidation !== 'broadcast') this.#stopListening();
+  }
+
+  #installInvalidations(): void {
+    const broadcast = this.#l1Config?.invalidation === 'broadcast';
+    // A sibling write can revoke an in-flight promise even without L1.
+    // Subscribe only for the lifetime of those promises in that case.
+    if (this.#unsubscribe || (!broadcast && !this.#inFlight.size)) return;
+    const handle = (msg: InvalidationPush, sender?: object) => {
+      const key = msg.push === 'l1:invalidate' ? (msg.key as K) : undefined;
+      this.#forgetFlight(key);
+      if (!broadcast) return;
+      // A listener may synchronously read the key again or throw.
+      if (key === undefined) this.#l1!.clear(false, msg.version);
+      else this.#invalidateKey(key, msg.version);
+      if (sender !== this) {
+        this.#emitter.emit('l1:invalidate', { namespace: this.namespace, key: key ?? '*', reason: 'broadcast' });
+      }
+    };
+    // The primary pushes to every worker (including the writer) before
+    // replying. Replaying the reply locally would notify each sibling twice.
+    const subscribe = cluster.isPrimary ? subscribeInvalidations : getDefaultClient().subscribeInvalidations;
+    this.#unsubscribe = subscribe(this.namespace, handle);
+  }
+
+  #setLocalFromPrimary(key: K, value: V | undefined, response: LocalResponse<unknown>, read?: L1Read, index = 0): void {
+    if (!read || value === undefined) return;
     const remaining = response.ttls?.[index];
     // Older primaries may omit TTL metadata. Serve the result without caching
     // it locally rather than guessing an expiration.
-    if (enc === undefined || remaining === undefined) return;
+    if (remaining === undefined) return;
     const ttl = remaining === null ? undefined : remaining - (perfNow() - response.ttlStart!);
-    this.#l1!.set(enc, value, response.version, ttl, key, read);
+    this.#l1!.set(read.encodedKey, value, response.version, ttl, key, read);
   }
 
   #trackLocalRead(key: K): L1Read | undefined {
@@ -624,25 +603,24 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
     return enc === undefined ? undefined : this.#l1!.trackRead(enc);
   }
 
-  #getLocal(key: K, mode: 'get' | 'peek' | 'has' = 'get'): V | undefined {
+  #getLocal(key: K, mode: 'get' | 'peek' | 'has' | 'batch' = 'get'): V | undefined {
     const enc = encodeL1KeyOrUndefined(key);
     return enc === undefined ? undefined : this.#l1!.get(enc, key, mode);
   }
 
-  #clearLocal(): void {
-    this.#inFlight.clear();
-    this.#l1?.clear();
+  #deleteLocal(key: K, version?: number): void {
+    this.#forgetFlight(key);
+    this.#invalidateKey(key, version);
   }
 
-  #deleteLocal(key: K, version?: number): void {
-    this.#inFlight.delete(key);
+  #invalidateKey(key: K, version?: number): void {
     if (!this.#l1) return;
     const enc = encodeL1KeyOrUndefined(key);
     if (enc !== undefined) this.#l1.delete(enc, key, version === undefined, version);
   }
 
   #clearDispatch<T>(payload: ExecPayload): Promise<T> {
-    this.#clearLocal();
+    this.clearLocal();
     return this.#dispatch<T>(payload);
   }
 
@@ -656,27 +634,20 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
   }
 
   async #dispatchWithMeta<T>(
-    payload: ExecPayload,
+    request: ExecPayload,
     failsafe: 'resolve' | 'reject',
     resubscribe = true,
   ): Promise<LocalResponse<T>> {
     // destroy() releases subscriptions. Reusing the instance must restore
     // invalidation delivery before another read can warm its local cache.
-    if (resubscribe && payload.op !== 'destroy' && payload.op !== 'init') this.#installL1Subscription();
-    const ttlStart = payload.includeTTL ? perfNow() : undefined;
-    const request = { ...payload, cacheOptions: this.#lruOptions } as ExecPayload;
-    const publish = <R>(fn: () => R): R => {
-      this.#publishingOwnMutation = true;
-      try {
-        return fn();
-      } finally {
-        this.#publishingOwnMutation = false;
-      }
-    };
-    let r: DispatchResult<unknown>;
+    if (resubscribe && request.op !== 'destroy' && request.op !== 'init') this.#installInvalidations();
+    const ttlStart = request.includeTTL ? perfNow() : undefined;
+    // Both the request and response belong to this call.
+    request.cacheOptions = this.#lruOptions;
+    let r: LocalResponse<unknown>;
     if (cluster.isPrimary) {
       try {
-        r = publish(() => dispatchAndBroadcast(this.namespace, request));
+        r = dispatchAndBroadcast(this.namespace, request, { sender: this });
       } catch (e) {
         // Primary-mode errors always reject; failsafe only applies to IPC
         // timeouts in worker mode.
@@ -689,11 +660,8 @@ export class LRUCacheClustered<K extends {} = string, V extends {} = {}> {
       );
     }
     for (const key of r.evictedKeys ?? []) this.#deleteLocal(key as K, r.version);
-    if (!cluster.isPrimary && r.version > 0 && shouldEmitLocalInvalidation(request, r.value)) {
-      const msg = buildInvalidation(this.namespace, request, r.version);
-      if (msg) publish(() => emitInvalidation(msg));
-    }
-    return { ...r, ttlStart } as LocalResponse<T>;
+    if (request.includeTTL) r.ttlStart = ttlStart;
+    return r as LocalResponse<T>;
   }
 }
 

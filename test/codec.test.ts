@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { LRUCacheClustered } from '../src/index.ts';
-import { wrap, type Codec } from '../src/codec.ts';
+import { wrap, type Codec, type WrappedCache } from '../src/codec.ts';
 import { caches } from '../src/primary.ts';
 
 /* eslint-disable @typescript-eslint/no-empty-object-type */
@@ -123,6 +123,28 @@ void test('wrap: [Symbol.asyncIterator] yields decoded entries', async () => {
   const map = new Map(collected);
   assert.equal(map.get('a'), 1);
   assert.equal(map.get('b'), 2);
+});
+
+void test('wrap: early iteration decodes only the entries consumed', async () => {
+  const cache = new LRUCacheClustered<string, string>({ namespace: 'codec-early-exit', max: 2 });
+  await cache.mSet([
+    ['a', 'unread'],
+    ['b', 'first'],
+  ]);
+  const decoded: string[] = [];
+  const wrapped = wrap(cache, {
+    encode: (value: string) => value,
+    decode(value) {
+      decoded.push(value);
+      return value;
+    },
+  });
+  for await (const pair of wrapped) {
+    assert.deepEqual(pair, ['b', 'first']);
+    break;
+  }
+  assert.deepEqual(decoded, ['first']);
+  await cache.destroy();
 });
 
 void test('wrap: fetch dedups concurrent calls and decodes the cached value', async () => {
@@ -261,15 +283,17 @@ void test('wrap: exposes underlying cache via .cache for escape hatches', async 
   caches.clear();
   const inner = new LRUCacheClustered<string, Buffer>({ namespace: 'codec-escape', max: 10 });
   const c = wrap(inner, gzipJsonCodec);
-  assert.equal(c.cache.namespace, 'codec-escape');
+  const legacy: WrappedCache<string, NonNullable<unknown>> = c;
+  assert.equal(legacy.cache.namespace, 'codec-escape');
   assert.equal(c.namespace, 'codec-escape');
   // Drop down to the underlying cache to access raw form.
   await c.set('k', { hello: 'world' });
-  const dump = await inner.dump();
+  const dump = await c.cache.dump();
   assert.equal(dump.length, 1);
   // Round-trip through clear + load on the underlying form.
-  await inner.clear();
-  await inner.load(dump);
+  await c.cache.clear();
+  await c.cache.load(dump);
+  assert.ok((await c.cache.get('k'))?.byteLength);
   assert.deepEqual(await c.get('k'), { hello: 'world' });
 });
 

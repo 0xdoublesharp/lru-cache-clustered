@@ -134,9 +134,11 @@ What to look for:
 
 ## `clustered-multilayer-redis-server.ts`
 
-Two-layer cache demonstrating clustered LRU as L1 in front of Redis as L2, with a simulated origin behind both. Uses `cache.fetch()` so concurrent L1 misses for the same key collapse to a single Redis read across the whole cluster.
+Two-layer cache demonstrating clustered LRU as L1 in front of Redis as L2, with a simulated origin behind both. With `cache.fetch()`, only one worker in each cluster contacts Redis for concurrent L1 misses on the same key.
 
-Requires a running Redis (defaults to `redis://127.0.0.1:6379`) and the `redis` client package:
+Requires a running Redis with scripting enabled (defaults to `redis://127.0.0.1:6379`) and the `redis` client package. On a miss, a temporary marker lets the origin response update Redis only while the load is current. If invalidation removes the marker during the load, the request returns HTTP 409 and the client can retry.
+
+When another cluster is already loading the product, the example waits for its result with increasing delays between Redis reads. If the wait exceeds the simulated origin latency plus two seconds, the request returns HTTP 503 with a `Retry-After` header. Invalidation clears Redis and the current cluster's L1. Other clusters keep their own warm entries until their local TTL expires.
 
 ```sh
 pnpm add -D redis

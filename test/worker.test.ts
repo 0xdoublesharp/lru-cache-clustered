@@ -332,6 +332,8 @@ void test('subscribeInvalidations delivers pushes filtered by namespace', async 
   // Push to alpha
   listener?.({ source: 'lcfcap', push: 'l1:invalidate', namespace: 'alpha', key: 'k', version: 5 });
   listener?.({ source: 'lcfcap', push: 'l1:invalidate', namespace: 'beta', key: 'k', version: 6 });
+  // JSON drops symbol keys. A keyless targeted push must never become a namespace flush.
+  listener?.({ source: 'lcfcap', push: 'l1:invalidate', namespace: 'alpha', version: 7 });
   // Push without our SOURCE - should be ignored
   listener?.({ source: 'other', push: 'l1:invalidate', namespace: 'alpha', key: 'k', version: 7 });
   // Plain response - should not deliver to invalidation handlers

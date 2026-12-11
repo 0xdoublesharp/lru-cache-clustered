@@ -306,6 +306,8 @@ for (const serialization of ['json', 'advanced'] as const) {
           ['b', 2],
         ]);
         assert.equal(hot.stats.hits, 2);
+        assert.equal(hot.stats.ipcAvoided, 1);
+        await assert.rejects(worker.send('fetchLocal', { namespace, key: { id: 1 } }), /primitive key/);
         assert.deepEqual(operations, []);
       } finally {
         await worker.stop();

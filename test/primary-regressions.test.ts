@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { LRUCacheClustered } from '../src/index.ts';
 import { SOURCE, type Request } from '../src/messages.ts';
-import { caches, dispatchAndBroadcast, getNamespaceVersion, handleRequest, versions } from '../src/primary.ts';
+import { caches, dispatchAndBroadcast, getNamespaceVersion, handleRequest, stats, versions } from '../src/primary.ts';
 
 const runFile = promisify(execFile);
 function request(namespace: string, op: string, extra: object = {}) {
@@ -103,6 +103,32 @@ void test('failed set leaves a fetch claim usable; oversized set supersedes it',
   assert.ok(superseded.ok);
   assert.equal(superseded.value, false);
   request(namespace, 'destroy');
+});
+
+void test('workers receive an entire mutation before writes nested in a primary listener', async () => {
+  const original = cluster.workers;
+  const sent: { key: string; version: number }[] = [];
+  const options = { namespace: 'primary-nested-order', max: 1 };
+  const writer = new LRUCacheClustered(options);
+  const observer = new LRUCacheClustered({ ...options, localL1: { experimental: true } });
+  await writer.set('victim', 1);
+  (cluster as unknown as { workers: unknown }).workers = {
+    '9999': { isConnected: () => true, send: (msg: (typeof sent)[number]) => sent.push(msg) },
+  };
+  try {
+    observer.once('l1:invalidate', () => void observer.set('inner', 3));
+    await writer.set('outer', 2);
+    assert.deepEqual(
+      sent.map(({ key }) => key),
+      ['outer', 'victim', 'inner', 'outer'],
+    );
+    assert.equal(sent[0]!.version, sent[1]!.version);
+    assert.ok(sent[1]!.version < sent[2]!.version);
+    assert.equal(sent[2]!.version, sent[3]!.version);
+  } finally {
+    (cluster as unknown as { workers: unknown }).workers = original;
+    await observer.destroy();
+  }
 });
 
 void test('partial batch failure broadcasts to workers', () => {
@@ -564,6 +590,55 @@ void test('late worker attachment deduplicates fork events so requests never exe
   }
 });
 
+for (const action of ['evict', 'expire', 'delete', 'set'] as const) {
+  void test(`an admitted fetch result pending delivery respects ${action}`, (t) => {
+    let now = 1000;
+    t.mock.method(performance, 'now', () => now);
+    const namespace = `primary-owed-${action}`;
+    const key = 'key';
+    const state = (globalThis as Record<PropertyKey, unknown>)[Symbol.for('lru-cache-clustered.primary')] as {
+      fetchLocks: Map<string, Map<unknown, unknown>>;
+    };
+    try {
+      request(namespace, 'init', { options: { max: 1 } });
+      const token = claim(namespace);
+      const follower = request(namespace, 'fetchClaim', { key, requestId: 'waiter' });
+      assert.ok(follower.ok);
+      const { generation } = follower.value as { generation: string };
+      const store = request(namespace, 'fetchStore', { key, token, value: 'computed', ttl: 100 });
+      assert.ok(store.ok && store.value);
+      if (action === 'evict') {
+        const refresh = request(namespace, 'fetchClaim', { key, forceRefresh: true });
+        assert.ok(refresh.ok);
+        request(namespace, 'mSet', { entries: [['other', 'value']] });
+        const stale = request(namespace, 'fetchStore', {
+          key,
+          token: (refresh.value as { token: string }).token,
+          value: 'late',
+        });
+        assert.ok(stale.ok && !stale.value);
+      } else if (action === 'expire') {
+        now += 200;
+        assert.equal(caches.get(namespace)?.has(key), false);
+      } else if (action === 'set') request(namespace, 'set', { key, value: 'explicit' });
+      else request(namespace, 'delete', { key });
+      const result = request(namespace, 'fetchClaim', { key, requestId: 'waiter', generation, includeTTL: true });
+      if (action === 'delete') {
+        assert.ok(!result.ok);
+        assert.match(result.error.message, /superseded/i);
+      } else {
+        assert.ok(result.ok);
+        assert.deepEqual(result.value, { kind: 'value', value: action === 'set' ? 'explicit' : 'computed' });
+        assert.equal(stats.get(namespace)?.hits, 1);
+        if (action !== 'set') assert.ok((result.ttls?.[0] ?? Infinity) <= 0);
+      }
+      assert.equal(state.fetchLocks.has(namespace), false);
+    } finally {
+      request(namespace, 'destroy');
+    }
+  });
+}
+
 void test('oversize fetchStore delivers computed value to registered followers and prunes lock', () => {
   const namespace = 'primary-oversize-fetch-followers';
   const state = (globalThis as Record<PropertyKey, unknown>)[Symbol.for('lru-cache-clustered.primary')] as {
@@ -770,7 +845,15 @@ void test('forceRefresh does not discard an oversize fetchStore result owed to r
     const gen1 = (f1.value as { generation: string }).generation;
 
     // Leader 1 completes with an oversize value owed to f1.
-    assert.equal(request(namespace, 'fetchStore', { key: 'k', token: tok1, value: 'big-val', size: 6 }).ok, true);
+    const store = request(namespace, 'fetchStore', {
+      key: 'k',
+      token: tok1,
+      value: 'big-val',
+      size: 6,
+      includeTTL: true,
+    });
+    assert.ok(store.ok);
+    assert.equal(store.l1Value, undefined, 'avoid echoing a value that cannot enter L1');
 
     // Before f1 polls, a forced refresh starts and finishes with a smaller value.
     const l2 = request(namespace, 'fetchClaim', { key: 'k', requestId: 'l2', forceRefresh: true });
@@ -779,9 +862,10 @@ void test('forceRefresh does not discard an oversize fetchStore result owed to r
     assert.equal(request(namespace, 'fetchStore', { key: 'k', token: tok2, value: 'refreshed', size: 1 }).ok, true);
 
     // f1 must still receive 'big-val' and prune the lock; new readers see 'refreshed'.
-    const f1Res = request(namespace, 'fetchClaim', { key: 'k', requestId: 'f1', generation: gen1 });
+    const f1Res = request(namespace, 'fetchClaim', { key: 'k', requestId: 'f1', generation: gen1, includeTTL: true });
     assert.ok(f1Res.ok);
     assert.deepEqual(f1Res.value, { kind: 'value', value: 'big-val' });
+    assert.deepEqual(f1Res.ttls, [0], 'an owed result cannot borrow the refreshed entry’s lifetime');
     assert.equal(state.fetchLocks.has(namespace), false);
     assert.equal((request(namespace, 'get', { key: 'k' }) as { value: unknown }).value, 'refreshed');
 
@@ -828,6 +912,66 @@ void test('forceRefresh does not discard an oversize fetchStore result owed to r
   } finally {
     request(namespace, 'destroy');
   }
+});
+
+void test('failed construction leaves no cache or statistics and rejects invalid TTLs even without autopurge', () => {
+  const namespace = 'failed-init-retry';
+  for (const options of [{ max: 5, ttl: NaN }, { max: 5, ttl: null }, { max: -1 }]) {
+    assert.equal(request(namespace, 'init', { options }).ok, false);
+    assert.equal(caches.has(namespace), false);
+    assert.equal(stats.has(namespace), false);
+    assert.equal(dispatchAndBroadcast(namespace, { op: 'destroy' }).value, false);
+  }
+});
+
+void test('the last follower can release lost leadership using its known generation', () => {
+  const ns = 'lost-takeover';
+  const token = claim(ns);
+  const key = 'key';
+  const requestId = 'last';
+  const follow = request(ns, 'fetchClaim', { key, requestId });
+  assert.ok(follow.ok);
+  const { generation } = follow.value as { generation: string };
+  request(ns, 'fetchAbort', { key, token });
+  assert.equal(request(ns, 'fetchStore', { key, value: 'unauthorized' }).ok, true);
+  assert.equal(caches.get(ns)?.has(key), false, 'a leaderless lock cannot accept a missing token');
+  assert.equal(dispatchAndBroadcast(ns, { op: 'fetchAbort', key, token: undefined as never }).value, false);
+  const promoted = request(ns, 'fetchClaim', { key, requestId, generation });
+  assert.ok(promoted.ok && (promoted.value as { kind: string }).kind === 'leader');
+  assert.equal(dispatchAndBroadcast(ns, { op: 'fetchRelease', key, requestId, generation }).value, true);
+  assert.ok(claim(ns));
+  request(ns, 'destroy');
+});
+
+void test('namespace mutations count evictions without echoing redundant keys', () => {
+  const ns = 'batch-evictions';
+  request(ns, 'init', { options: { max: 1 } });
+  const entries = Array.from({ length: 100 }, (_, i) => [i, i]);
+  const result = request(ns, 'mSet', { entries });
+  assert.ok(result.ok);
+  assert.equal(result.evictedKeys, undefined);
+  assert.equal(stats.get(ns)?.evictions, 99);
+  request(ns, 'destroy');
+});
+
+void test('invalid snapshot timestamps cannot replace existing data with immortal entries', async () => {
+  const cache = new LRUCacheClustered<string, string>({ namespace: 'invalid-load-start', max: 2 });
+  await cache.set('key', 'retained');
+  for (const start of [NaN, Infinity, 0, null as never]) {
+    await assert.rejects(cache.load([['key', { value: 'bad', ttl: 100, start }]]), /invalid start/);
+    assert.equal(await cache.get('key'), 'retained');
+  }
+  await cache.destroy();
+});
+
+void test('count-bounded counters avoid reading size metadata', async (t) => {
+  const cache = new LRUCacheClustered<string, number>({ namespace: 'counter-metadata', max: 5, ttl: 60_000 });
+  const info = t.mock.method(cache.getCache()!, 'info');
+  assert.equal(await cache.incr('count'), 1);
+  assert.equal(await cache.incr('count'), 2);
+  assert.equal(await cache.decr('count'), 1);
+  assert.equal(info.mock.callCount(), 0);
+  await cache.destroy();
 });
 
 void test('JSON-coerced null sizes in incr and mSet reject instead of falling back', () => {

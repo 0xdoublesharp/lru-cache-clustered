@@ -1031,6 +1031,39 @@ void test('mGet preserves input order when L1 partially hits', async () => {
   );
 });
 
+for (const localL1 of [false, { experimental: true }] as const) {
+  void test(`mGet snapshots mutable inputs and looks up each distinct key once (L1 ${!!localL1})`, async () => {
+    const cache = new LRUCacheClustered<string, number>({ namespace: `batch-snapshot-${!!localL1}`, max: 5, localL1 });
+    await cache.mSet([
+      ['a', 1],
+      ['b', 2],
+    ]);
+    const keys = ['a', 'missing', 'b', ...Array<string>(99).fill('a')];
+    const pending = cache.mGet(keys);
+    keys.length = 0;
+    assert.deepEqual(
+      [...(await pending)],
+      [
+        ['a', 1],
+        ['missing', undefined],
+        ['b', 2],
+      ],
+    );
+    const stats = await cache.stats();
+    assert.equal(stats.hits, 2);
+    assert.equal(stats.misses, 1);
+    if (localL1) {
+      await cache.mGet(['missing', 'b', 'a']);
+      assert.equal(cache.localStats()?.ipcAvoided, 0);
+      await cache.mGet(['a', 'b', 'a']);
+      await cache.mGet([]);
+      assert.equal(cache.localStats()?.ipcAvoided, 1);
+      assert.equal(cache.localStats()?.hits, 4);
+    }
+    await cache.destroy();
+  });
+}
+
 void test('mGet with bypassL1: true skips L1', async () => {
   const c = new LRUCacheClustered<string, number>({
     namespace: 'l1-mget-bypass',
@@ -1823,6 +1856,7 @@ void test(
       });
       await enterCross;
       await sibling.set('cross', 'fresh-cross');
+      assert.equal(await cache.fetch('cross', () => 'unused'), 'fresh-cross');
       assert.equal(await cache.withoutLocal().fetch('cross', () => 'unused'), 'fresh-cross');
       releaseCross();
       assert.equal(await slowCross, 'fresh-cross');

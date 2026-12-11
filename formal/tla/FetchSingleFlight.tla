@@ -17,7 +17,7 @@ VARIABLES
   lockOwner,       \* Callers \cup {NONE}: ownerRequestId of active leader
   lockFollowers,   \* SUBSET Callers: registered follower request IDs
   lockExpired,     \* BOOLEAN: whether 30s fetch lease has expired
-  lockResolved,    \* [Callers -> Vals \cup {NONE}]: unadmitted (oversize) results owed per follower
+  lockResolved,    \* [Callers -> Vals \cup {NONE}]: completed results owed per follower
   nextTok,         \* 0..MaxTokens: monotonic primaryState.nextFetchToken
   cState,          \* [Callers -> {"idle", "claimPending", "leader", "follower",
                    \*              "doneVal", "doneSuperseded", "doneFailed"}]
@@ -74,7 +74,7 @@ StartFetch(c, force) ==
 ProcessClaim(c) ==
   /\ cState[c] \in {"claimPending", "follower"}
   /\ IF lockPresent /\ lockResolved[c] /= NONE
-     THEN \* Deliver owed oversize result directly and prune lock when empty
+     THEN \* Deliver completed result directly and prune lock when empty
        LET remRes == [lockResolved EXCEPT ![c] = NONE]
            removeLock == ~lockHasToken /\ lockFollowers = {} /\ ~HasResolved(remRes)
        IN /\ IF removeLock
@@ -143,10 +143,8 @@ ProcessClaim(c) ==
 LeaderStore(c, v, admitted) ==
   /\ cState[c] = "leader"
   /\ IF lockPresent /\ lockHasToken /\ lockToken = cTok[c]
-     THEN \* Token matches: store value (or record owed oversize results per follower)
-       LET nextRes == IF ~admitted /\ lockFollowers /= {}
-                      THEN [x \in Callers |-> IF x \in lockFollowers THEN v ELSE lockResolved[x]]
-                      ELSE lockResolved
+     THEN \* Cache admission is independent of delivering the result.
+       LET nextRes == [x \in Callers |-> IF x \in lockFollowers THEN v ELSE lockResolved[x]]
            removeLock == ~HasResolved(nextRes)
        IN /\ nsExists' = TRUE
           /\ cacheVal' = IF admitted THEN v ELSE NONE
@@ -260,6 +258,21 @@ LeaseExpire ==
   /\ UNCHANGED <<nsExists, cacheVal, lockPresent, lockHasToken, lockToken, lockGen,
                  lockOwner, lockFollowers, lockResolved, nextTok, cState, cTok, cGen, cForce, cVal>>
 
+\* Expiry drops only the cached value. Eviction also revokes active work.
+LoseEntry(evicted) ==
+  /\ cacheVal /= NONE
+  /\ cacheVal' = NONE
+  /\ IF evicted
+     THEN /\ lockPresent' = HasResolved(lockResolved)
+          /\ lockHasToken' = FALSE
+          /\ lockToken' = 0
+          /\ lockGen' = 0
+          /\ lockOwner' = NONE
+          /\ lockFollowers' = {}
+          /\ lockExpired' = FALSE
+     ELSE UNCHANGED <<lockPresent, lockHasToken, lockToken, lockGen, lockOwner, lockFollowers, lockExpired>>
+  /\ UNCHANGED <<nsExists, lockResolved, nextTok, cState, cTok, cGen, cForce, cVal>>
+
 \* Explicit mutations supersede the active fetch lock
 ExplicitSet(v) ==
   /\ nsExists' = TRUE
@@ -288,6 +301,7 @@ Next ==
   \/ \E c \in Callers : TimeoutAndRelease(c)
   \/ \E c \in Callers : WorkerExit(c)
   \/ LeaseExpire
+  \/ \E evicted \in BOOLEAN : LoseEntry(evicted)
   \/ \E v \in Vals : ExplicitSet(v)
   \/ ExplicitDelete
   \/ ExplicitDestroy

@@ -120,6 +120,24 @@ try {
   );
   results.push({ timeoutMessage, cleanup });
   await timeoutLeader.destroy();
+
+  // Drive the actual primary over IPC, with the follower's poll deliberately
+  // held until capacity pressure has removed the successful leader's value.
+  const opts = { namespace: 'worker-owed-after-eviction', timeout: 2000, failsafe: 'reject' as const };
+  await send(opts, { op: 'init', options: { max: 1 } });
+  const { value: leader } = await send<{ token: string }>(opts, { op: 'fetchClaim', key: 'k', requestId: 'a' });
+  const { value: waiter } = await send<{ generation: string }>(opts, { op: 'fetchClaim', key: 'k', requestId: 'b' });
+  await send(opts, { op: 'fetchStore', key: 'k', token: leader.token, value: 'computed' });
+  await send(opts, { op: 'set', key: 'other', value: 'unrelated' });
+  const poll = await send(opts, {
+    op: 'fetchClaim',
+    key: 'k',
+    requestId: 'b',
+    generation: waiter.generation,
+    includeTTL: true,
+  });
+  results.push({ claim: poll.value, ttls: poll.ttls });
+  await send(opts, { op: 'destroy' });
   process.send?.({ kind: 'result', results }, () => process.disconnect?.());
 } catch (error) {
   process.send?.({ kind: 'error', message: String(error) }, () => process.disconnect?.());

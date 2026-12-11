@@ -21,4 +21,5 @@ jobs:
       - run: pnpm knip
       - run: pnpm type-coverage
       - run: pnpm build
+      - run: pnpm test:types
       - run: pnpm size

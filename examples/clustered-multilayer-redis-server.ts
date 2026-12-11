@@ -3,6 +3,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { LRUCacheClustered } from '../src/index.ts';
+import { SUPERSEDED_ERROR } from '../src/primary.ts';
 
 const ENTRYPOINT = fileURLToPath(import.meta.url);
 const HOST = '127.0.0.1';
@@ -28,10 +29,27 @@ type RedisLike = {
   connect: () => Promise<void>;
   quit: () => Promise<unknown>;
   get: (key: string) => Promise<string | null>;
-  set: (key: string, value: string, options?: { EX?: number }) => Promise<unknown>;
+  eval: (script: string, options: { keys: string[]; arguments: string[] }) => Promise<string | number | null>;
   del: (key: string | string[]) => Promise<number>;
   on: (event: string, listener: (...args: unknown[]) => void) => unknown;
 };
+
+// Reserve a cold key in the same Redis operation as the read. Invalidation
+// removes this marker too, so a slow origin response cannot restore old data.
+const readOrReserve = `
+  local value = redis.call('GET', KEYS[1])
+  if value then return value end
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  return nil
+`;
+const storeIfReserved = `
+  if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+  redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+  return 1
+`;
+
+class LoadInvalidated extends Error {}
+class LoadPending extends Error {}
 
 function readPositiveInt(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -50,6 +68,18 @@ function writeJson(res: ServerResponse, statusCode: number, body: unknown): void
 }
 
 function writeError(res: ServerResponse, error: unknown): void {
+  if (error instanceof LoadInvalidated || (error instanceof Error && error.message === SUPERSEDED_ERROR)) {
+    writeJson(res, 409, {
+      error: 'load_invalidated',
+      message: 'The load was invalidated. Retry the request.',
+    });
+    return;
+  }
+  if (error instanceof LoadPending) {
+    res.setHeader('Retry-After', '1');
+    writeJson(res, 503, { error: 'load_pending', message: 'Another server is loading this product. Retry shortly.' });
+    return;
+  }
   const message = error instanceof Error ? error.message : String(error);
   writeJson(res, 500, { error: 'internal_error', message });
 }
@@ -86,7 +116,6 @@ function startPrimary(): void {
   console.log(
     `[primary ${process.pid}] multilayer (LRU + Redis) example listening on http://${HOST}:${PORT} with ${WORKERS} workers`,
   );
-  console.log(`[primary ${process.pid}] redis url: ${REDIS_URL}`);
 
   for (let i = 0; i < WORKERS; i += 1) {
     cluster.fork();
@@ -101,6 +130,7 @@ async function startWorker(): Promise<void> {
   // L1: clustered, in-process LRU shared across every worker via the primary.
   // Sub-millisecond hits, no network. Holds the hottest keys.
   const l1 = await LRUCacheClustered.getInstance<string, ProductRecord>({
+    failsafe: 'reject',
     namespace: 'example-multilayer-products',
     max: 1_000,
     ttl: L1_TTL_MS,
@@ -123,9 +153,7 @@ async function startWorker(): Promise<void> {
     return record;
   };
 
-  // Returns the value plus which layer answered. Cluster-wide single-flight
-  // through cache.fetch() ensures concurrent L1 misses for the same key
-  // collapse to one Redis read (and at most one origin call) across workers.
+  // Only one worker in this cluster talks to Redis for each concurrent miss.
   const getProduct = async (id: string): Promise<{ source: Source; product: ProductRecord }> => {
     let source: Source = 'l1';
     const key = `product:${id}`;
@@ -134,8 +162,26 @@ async function startWorker(): Promise<void> {
       key,
       async () => {
         // L1 missed and we are the leader for this key across the cluster.
-        const raw = await redis.get(`l2:${key}`);
-        if (raw) {
+        const redisKey = `l2:${key}`;
+        const keys = [redisKey];
+        const token = `loading:${globalThis.crypto.randomUUID()}`;
+        let raw = await redis.eval(readOrReserve, {
+          keys,
+          arguments: [token, String(Math.ceil(ORIGIN_LATENCY_MS / 1000) + 30)],
+        });
+        // Respect another cluster's reservation. Back off between checks and
+        // bound the wait in case the origin or its worker stops responding.
+        if (typeof raw === 'string' && raw.startsWith('loading:')) {
+          const reservation = raw;
+          const deadline = Date.now() + ORIGIN_LATENCY_MS + 2000;
+          for (let delay = 25; raw === reservation; delay = Math.min(delay * 2, 250)) {
+            if (Date.now() >= deadline) throw new LoadPending();
+            await sleep(delay);
+            raw = await redis.get(redisKey);
+          }
+          if (!raw || raw.startsWith('loading:')) throw new LoadInvalidated();
+        }
+        if (typeof raw === 'string') {
           source = 'l2';
           return JSON.parse(raw) as ProductRecord;
         }
@@ -143,7 +189,11 @@ async function startWorker(): Promise<void> {
         // L2 missed too. Hit origin and write through to Redis on the way back.
         source = 'origin';
         const fresh = await fetchFromOrigin(id);
-        await redis.set(`l2:${key}`, JSON.stringify(fresh), { EX: L2_TTL_S });
+        const stored = await redis.eval(storeIfReserved, {
+          keys,
+          arguments: [token, JSON.stringify(fresh), String(L2_TTL_S)],
+        });
+        if (!stored) throw new LoadInvalidated();
         return fresh;
       },
       { ttl: L1_TTL_MS },
@@ -154,7 +204,9 @@ async function startWorker(): Promise<void> {
 
   const invalidate = async (id: string): Promise<{ l1Deleted: boolean; l2Deleted: number }> => {
     const key = `product:${id}`;
-    const [l1Deleted, l2Deleted] = await Promise.all([l1.delete(key), redis.del(`l2:${key}`)]);
+    // Clear Redis first so a new L1 miss cannot copy back the old record.
+    const l2Deleted = await redis.del(`l2:${key}`);
+    const l1Deleted = await l1.delete(key);
     return { l1Deleted, l2Deleted };
   };
 
@@ -193,7 +245,6 @@ async function startWorker(): Promise<void> {
               stats: await l1.stats(),
               keys: await l1.keys(),
             },
-            redisUrl: REDIS_URL,
           });
           return;
         }

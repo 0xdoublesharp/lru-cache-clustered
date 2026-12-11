@@ -40,7 +40,7 @@ Requires **Node.js 22 or newer**. Includes ESM and CommonJS builds and TypeScrip
 
 > `@0xdoublesharp/lru-cache-clustered` is the canonical package name. `lru-cache-for-clusters-as-promised` is published from the same build at the same version.
 
-**2.1.5** is a maintenance release updating development tooling (`pnpm` 12, `tsup` 9, `c8` 12, `size-limit` 14, and security overrides) on top of the **2.1.4** reliability and formal-verification updates. See the [release notes](./CHANGELOG.md#215--2026-11-23) for details.
+**2.1.6** keeps completed fetch results available to waiting callers across eviction and expiry, fixes L1 invalidation races, and reduces duplicate work in batch reads. See the [release notes](./CHANGELOG.md#216--2026-12-11) for details.
 
 ## Quick start
 
@@ -104,7 +104,7 @@ The [example guide](./examples/README.md) includes request commands, ports, and 
 | [Job intake](./examples/clustered-idempotency-server.ts)                    | Suppress duplicate submissions with `setIfAbsent()`.                          | `pnpm example:idempotency` |
 | [Compressed documents](./examples/clustered-compressed-documents-server.ts) | Encode stored values with `wrap()`.                                           | `pnpm example:documents`   |
 | [Local L1 controls](./examples/clustered-l1-controls-server.ts)             | Try method filters, bypass reads, invalidation, and write-through population. | `pnpm example:l1`          |
-| [Redis layers](./examples/clustered-multilayer-redis-server.ts)             | Put shared memory and worker L1 in front of Redis. Requires Redis.            | `pnpm example:multilayer`  |
+| [Redis layers](./examples/clustered-multilayer-redis-server.ts)             | Cache Redis reads in shared memory. Requires Redis with scripting enabled.    | `pnpm example:multilayer`  |
 
 The [basic L1 server](./examples/clustered-l1-server.ts) also runs with `node --import tsx examples/clustered-l1-server.ts`.
 
@@ -136,6 +136,8 @@ Set `experimental: true` to opt in. Explicit `localL1.ttl` values must be positi
 Reuse one cache instance per namespace in each worker. Each constructor or `getInstance()` call creates a separate local L1, so recreating the instance per request loses its warm entries.
 
 A cold `fetch()` claims the key and stores the result in two IPC requests. Followers poll the claim once per cycle without inflating primary miss counts and reuse the leader's result, including oversized values (`size > maxEntrySize`) that are not admitted into the primary cache.
+
+Once a load succeeds, registered followers can collect its result even if the entry expires or is evicted before their next poll. This does not put the value back into the cache. Evicting an entry during an unfinished refresh revokes that refresh. Explicit writes and deletes still take precedence over pending results.
 
 L1 misses receive values and remaining TTLs in one primary response. A cold `mGet()` uses one IPC request for the batch, and a fully warm batch uses none. Local hits cannot extend an entry past the primary expiration recorded in that response, even with `updateAgeOnGet` or `allowStale` enabled.
 
@@ -239,7 +241,7 @@ Function-valued `lru-cache` options such as `dispose`, `disposeAfter`, `sizeCalc
 
 > **Fail-fast startup.** `LRUCacheClustered.getInstance()` and `cache.healthCheck()` always reject if the primary cannot answer, regardless of `failsafe`, so you can use them as hard startup checks.
 
-> **Key/value contract.** Like `lru-cache`, keys and values must be non-nullish. Passing `null` or `undefined` rejects. Use string keys across workers: IPC copies object keys, so object identity cannot be shared between processes.
+> **Key/value contract.** Like `lru-cache`, keys and values must be non-nullish. Passing `null` or `undefined` rejects. Use string keys across workers. IPC copies objects on each request, so worker `fetch()` and `memoize()` reject object keys before starting a load. Primary-only caches retain object identity.
 
 ## API
 
@@ -271,7 +273,7 @@ Handle several keys in one call to avoid a separate trip to the primary for ever
 
 | Method                           | Returns                           | Notes                                                                                                            |
 | -------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `mGet(keys, { bypassL1? })`      | `Promise<Map<K, V \| undefined>>` | Preserves input key order even when L1 partially hits.                                                           |
+| `mGet(keys, { bypassL1? })`      | `Promise<Map<K, V \| undefined>>` | Reads each distinct key once and preserves first-occurrence order, including partial L1 hits.                    |
 | `mSet(entries, { ttl?, size? })` | `Promise<void>`                   | `entries: Iterable<[K, V] \| [K, V, { ttl?, size? }]>`; outer opts apply as defaults. Clears this instance's L1. |
 | `mDelete(keys)`                  | `Promise<void>`                   |                                                                                                                  |
 

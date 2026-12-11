@@ -34,12 +34,15 @@ function writeJson(res: ServerResponse, statusCode: number, body: unknown): void
 
 function writeError(res: ServerResponse, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  writeJson(res, 500, { error: 'internal_error', message });
+  if (error instanceof MissingParameter) writeJson(res, 400, { error: 'missing_parameter', message });
+  else writeJson(res, 500, { error: 'internal_error', message });
 }
+
+class MissingParameter extends Error {}
 
 function requireParam(url: URL, name: string): string {
   const value = url.searchParams.get(name)?.trim();
-  if (!value) throw new Error(`Missing required query parameter: ${name}`);
+  if (!value) throw new MissingParameter(`Missing required query parameter: ${name}`);
   return value;
 }
 
@@ -66,6 +69,7 @@ async function startWorker(): Promise<void> {
   // Session state is created once in the primary-owned cache and then read or
   // updated by any worker that handles subsequent requests.
   const cache = await LRUCacheClustered.getInstance<string, SessionRecord>({
+    failsafe: 'reject',
     namespace: 'example-sessions',
     max: 10_000,
     ttl: SESSION_TTL_MS,
@@ -104,6 +108,10 @@ async function startWorker(): Promise<void> {
           return;
         }
 
+        if (!['/login', '/session', '/touch', '/ttl', '/logout'].includes(url.pathname)) {
+          writeJson(res, 404, { error: 'not_found' });
+          return;
+        }
         const sessionId = requireParam(url, 'sid');
         const key = `session:${sessionId}`;
 
@@ -180,16 +188,11 @@ async function startWorker(): Promise<void> {
           return;
         }
 
-        if (url.pathname === '/logout') {
-          writeJson(res, 200, {
-            action: 'logout',
-            servedBy: { pid: process.pid, workerId: cluster.worker?.id },
-            deleted: await cache.delete(key),
-          });
-          return;
-        }
-
-        writeJson(res, 404, { error: 'not_found' });
+        writeJson(res, 200, {
+          action: 'logout',
+          servedBy: { pid: process.pid, workerId: cluster.worker?.id },
+          deleted: await cache.delete(key),
+        });
       } catch (error) {
         writeError(res, error);
       }

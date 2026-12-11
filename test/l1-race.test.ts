@@ -2,6 +2,168 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LRUCacheClustered } from '../src/index.ts';
 
+for (const operation of ['clearLocal', 'invalidateLocal'] as const) {
+  void test(`${operation} fences pending reads even when an invalidation listener throws`, async () => {
+    const cache = new LRUCacheClustered<string, number>({
+      namespace: `l1-throw-${operation}`,
+      max: 5,
+      localL1: { experimental: true },
+    });
+    await cache.set('k', 1, { updateL1: operation === 'invalidateLocal' });
+    let pending: Promise<number | undefined> | undefined;
+    if (operation === 'clearLocal') pending = cache.get('k');
+    else
+      cache.once('l1:invalidate', () => {
+        pending = cache.get('k');
+      });
+    cache.once('l1:invalidate', () => {
+      throw new Error('listener failed');
+    });
+    assert.throws(() => cache[operation]('k'), /listener failed/);
+    assert.equal(await pending, 1);
+    assert.equal(cache.localStats()?.size, 0);
+    await cache.destroy();
+  });
+}
+
+for (const operation of ['set', 'fetch'] as const) {
+  void test(`reentrant replacement cannot lend its TTL to an earlier ${operation}`, async () => {
+    const options = { namespace: `l1-borrow-ttl-${operation}`, maxSize: 5, ttl: 60_000 };
+    const observer = new LRUCacheClustered<string, string>({ ...options, localL1: { experimental: true } });
+    const writer = new LRUCacheClustered<string, string>({
+      ...options,
+      localL1: { experimental: true, invalidation: 'ttl-only' },
+    });
+    observer.once('l1:invalidate', () => void observer.set('k', 'fallback', { size: 1 }));
+    if (operation === 'set') await writer.set('k', 'short', { size: 1, ttl: 10, updateL1: true });
+    else assert.equal(await writer.fetch('k', () => 'oversized', { size: 6 }), 'oversized');
+    assert.equal(writer.localStats()?.size, 0);
+    assert.equal(await writer.get('k'), 'fallback');
+    await observer.destroy();
+  });
+}
+
+void test('a sibling destroyed during notification is skipped until reopened', async () => {
+  const options = { namespace: 'l1-unsubscribe-sibling', max: 5, localL1: { experimental: true } };
+  const first = new LRUCacheClustered(options);
+  const second = new LRUCacheClustered(options);
+  const writer = new LRUCacheClustered(options);
+  first.once('l1:invalidate', () => void second.destroy());
+  const seen: string[] = [];
+  second.on('l1:invalidate', ({ key }) => seen.push(key));
+  await writer.set('old', 1);
+  assert.deepEqual(seen, []);
+  await second.get('new');
+  await writer.set('new', 2);
+  assert.deepEqual(seen, ['new']);
+  await first.destroy();
+  await second.destroy();
+  await writer.destroy();
+});
+
+void test('a nested sibling write is visible to the outer writer', async () => {
+  const options = { namespace: 'nested-broadcast', max: 5, localL1: { experimental: true } };
+  const writer = new LRUCacheClustered(options);
+  const observer = new LRUCacheClustered(options);
+  const seen: string[] = [];
+  writer.on('l1:invalidate', ({ key }) => seen.push(key));
+  observer.once('l1:invalidate', () => void observer.set('inner', 2));
+  await writer.set('outer', 1);
+  assert.deepEqual(seen, ['inner']);
+  await observer.destroy();
+  await writer.destroy();
+});
+
+void test('no-op settings preserve a warm broadcast cache', async () => {
+  const cache = new LRUCacheClustered({
+    namespace: 'l1-no-op-tuning',
+    max: 2,
+    ttl: 5000,
+    localL1: { experimental: true },
+  });
+  await cache.set('k', 1, { updateL1: true });
+  await cache.max(2);
+  await cache.ttl(5000);
+  assert.equal(cache.localStats()?.size, 1);
+  await cache.destroy();
+});
+
+void test('a ttl-only cache clears evicted entries when the caller reduces capacity', async () => {
+  const cache = new LRUCacheClustered({
+    namespace: 'l1-tuning-capacity',
+    max: 3,
+    localL1: { experimental: true, invalidation: 'ttl-only' },
+  });
+  await cache.set('old', 1, { updateL1: true });
+  await cache.set('new', 2);
+  await cache.max(1);
+  assert.equal(await cache.get('old'), undefined);
+  await cache.destroy();
+});
+
+void test('reopening a cache inside a listener does not replay the current invalidation', async () => {
+  const options = { namespace: 'l1-reopen-in-listener', max: 10, localL1: { experimental: true } };
+  const reader = new LRUCacheClustered(options);
+  const writer = new LRUCacheClustered(options);
+  const pending: Promise<unknown>[] = [];
+  let notifications = 0;
+  reader.on('l1:invalidate', ({ key }) => {
+    if (key === 'k' && ++notifications === 1) pending.push(reader.destroy(), reader.get('k'));
+  });
+  await writer.set('k', 1);
+  await Promise.all(pending);
+  assert.equal(notifications, 1);
+  await writer.set('k', 2);
+  assert.equal(notifications, 2, 'the new subscription receives subsequent mutations');
+  await reader.destroy();
+  await writer.destroy();
+});
+
+void test('invalidation listeners can immediately read the updated key and cleared namespace', async () => {
+  const options = { namespace: 'l1-read-in-callback', max: 10 };
+  const reader = new LRUCacheClustered<string, string>({ ...options, localL1: { experimental: true } });
+  const writer = new LRUCacheClustered<string, string>(options);
+  await reader.set('k', 'old', { updateL1: true });
+  let observed: Promise<string | undefined> | undefined;
+  reader.on('l1:invalidate', ({ key }) => {
+    observed = reader.get(key === '*' ? 'k' : key);
+  });
+  await writer.set('k', 'new');
+  assert.equal(await observed, 'new');
+  await writer.clear();
+  assert.equal(await observed, undefined);
+  await reader.destroy();
+});
+
+void test('a self-invalidation callback cannot repopulate a ttl-only L1 from before the write', async () => {
+  const cache = new LRUCacheClustered<string, string>({
+    namespace: 'l1-self-callback',
+    max: 10,
+    localL1: { experimental: true, invalidation: 'ttl-only' },
+  });
+  await cache.set('k', 'old', { updateL1: true });
+  cache.on('l1:invalidate', () => void cache.get('k'));
+  await cache.set('k', 'new');
+  assert.equal(await cache.get('k'), 'new');
+  await cache.clear();
+  assert.equal(await cache.get('k'), undefined);
+  await cache.destroy();
+});
+
+void test('a delayed oversized follower result never warms L1 over a newer admitted value', async () => {
+  const options = { namespace: 'l1-oversize-owed', maxSize: 5 };
+  const reader = new LRUCacheClustered<string, string>({ ...options, localL1: { experimental: true } });
+  const writer = new LRUCacheClustered<string, string>(options);
+  const lead = writer.fetch('key', () => 'big-val', { size: 6 });
+  const follow = reader.fetch('key', () => 'unused', { size: 1 });
+  assert.equal(await lead, 'big-val');
+  await writer.fetch('key', () => 'new', { forceRefresh: true, size: 1 });
+  assert.equal(await follow, 'big-val');
+  assert.equal(reader.localStats()?.size, 0);
+  assert.equal(await reader.get('key'), 'new');
+  await reader.destroy();
+});
+
 void test('reusing a destroyed instance restores local invalidation subscriptions', async () => {
   const options = { namespace: 'l1-reused-after-destroy', max: 10 };
   const reader = new LRUCacheClustered<string, number>({

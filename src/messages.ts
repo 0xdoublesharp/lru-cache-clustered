@@ -9,7 +9,8 @@ type Source = typeof SOURCE;
 
 // Keep the debug namespace unscoped so it stays ergonomic in `DEBUG=...` and
 // stable across the canonical scoped package and the mirrored legacy publish.
-export const makeDebug = (suffix: string) => Debug(`lru-cache-clustered-${suffix}`);
+export const makeDebug = (suffix: string): ((format: string, ...args: unknown[]) => void) =>
+  Debug(`lru-cache-clustered-${suffix}`);
 export const perfNow = () => globalThis.performance.now();
 
 type RequestBase = {
@@ -167,6 +168,6 @@ export function isInvalidationPush(value: unknown): value is InvalidationPush {
     isOurMessage(value) &&
     typeof value.namespace === 'string' &&
     Number.isFinite(value.version) &&
-    (value.push === 'l1:invalidate' || value.push === 'l1:invalidate-namespace')
+    ((value.push === 'l1:invalidate' && value.key != null) || value.push === 'l1:invalidate-namespace')
   );
 }

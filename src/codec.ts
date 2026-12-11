@@ -16,9 +16,10 @@ export interface Codec<V, U> {
 // deliberately omit `incr`/`decr` (numeric ops that would not survive most
 // codecs) and `dump`/`load` (which speak the raw stored form). Reach those
 // via `wrapped.cache` when needed.
-// eslint-disable-next-line @typescript-eslint/no-empty-object-type
-export interface WrappedCache<K extends {}, V extends {}> {
-  readonly cache: LRUCacheClustered<K, never>;
+// Existing two-argument annotations erase the raw type. wrap() always infers U.
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type, @typescript-eslint/no-explicit-any
+export interface WrappedCache<K extends {}, V extends {}, U extends {} = any> {
+  readonly cache: LRUCacheClustered<K, U>;
   readonly namespace: string;
   readonly ready: Promise<void>;
 
@@ -53,23 +54,17 @@ export interface WrappedCache<K extends {}, V extends {}> {
 export function wrap<K extends {}, V extends {}, U extends {}>(
   cache: LRUCacheClustered<K, U>,
   codec: Codec<V, U>,
-): WrappedCache<K, V> {
+): WrappedCache<K, V, U> {
   const enc = (v: V): U | Promise<U> => codec.encode(v);
   const dec = (u: U): V | Promise<V> => codec.decode(u);
-  const decOpt = async (u: U | undefined): Promise<V | undefined> => (u === undefined ? undefined : dec(u));
-
-  // Cast once to a `never`-valued surface for the public `cache` field. Users
-  // who want to bypass the codec can drop in via `wrapped.cache as any` — we
-  // don't try to make that ergonomic, since doing so is the whole point of an
-  // escape hatch.
-  const underlying = cache as unknown as LRUCacheClustered<K, never>;
+  const decOpt = (u: U | undefined) => (u === undefined ? undefined : dec(u));
 
   const passthroughs = Object.fromEntries(
     'has delete getRemainingTTL mDelete keys size clear destroy healthCheck purgeStale stats'
       .split(' ')
       .map((m) => [m, (cache[m as keyof LRUCacheClustered<K, U>] as (...args: unknown[]) => unknown).bind(cache)]),
   ) as Pick<
-    WrappedCache<K, V>,
+    WrappedCache<K, V, U>,
     | 'has'
     | 'delete'
     | 'getRemainingTTL'
@@ -83,9 +78,9 @@ export function wrap<K extends {}, V extends {}, U extends {}>(
     | 'stats'
   >;
 
-  const wrapped: WrappedCache<K, V> = {
+  const wrapped: WrappedCache<K, V, U> = {
     ...passthroughs,
-    cache: underlying,
+    cache,
     namespace: cache.namespace,
     ready: cache.ready,
 
@@ -123,7 +118,7 @@ export function wrap<K extends {}, V extends {}, U extends {}>(
       return Promise.all(((await cache.entries()) ?? []).map(async ([k, v]): Promise<[K, V]> => [k, await dec(v)]));
     },
     async *[Symbol.asyncIterator]() {
-      for (const pair of await this.entries()) yield pair;
+      for (const [key, value] of (await cache.entries()) ?? []) yield [key, await dec(value)];
     },
 
     async fetch(key, fetcher, opts) {
